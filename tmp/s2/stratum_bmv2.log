@@ -1,0 +1,25 @@
+stratum_bmv2 -device_id=1 -chassis_config_file=/tmp/s2/chassis-config.txt -forwarding_pipeline_configs_file=/tmp/s2/pipe.txt -persistent_config_dir=/tmp/s2 -initial_pipeline=/root/dummy.json -cpu_port=255 -external_stratum_urls=0.0.0.0:50002 -local_stratum_url=localhost:40229 -max_num_controllers_per_node=10 -write_req_log_file=/tmp/s2/write-reqs.txt -read_req_log_file=/tmp/s2/read-reqs.txt -bmv2_log_level=info
+
+--------------------------------------------------------------------------------
+
+I20260215 20:24:25.325456   419 logging.cc:64] Stratum version: f8f71301cb602ac663818f2b185d57771b27d8e2 built at 2026-01-06T14:13:45+00:00 on host eda51458dc9c by user cr409.
+[0;31mE20260215 20:24:25.326164   419 main.cc:124] Starting bmv2 simple_switch and waiting for P4 pipeline
+[m[0;33mW20260215 20:24:25.329465   419 credentials_manager.cc:59] No key files provided, using insecure server credentials!
+[m[0;33mW20260215 20:24:25.330156   419 credentials_manager.cc:78] No key files provided, using insecure client credentials!
+[mI20260215 20:24:25.330611   419 hal.cc:127] Setting up HAL in COLDBOOT mode...
+I20260215 20:24:25.330742   419 config_monitoring_service.cc:94] Pushing the saved chassis config read from /tmp/s2/chassis-config.txt...
+I20260215 20:24:25.333969   419 bmv2_chassis_manager.cc:519] Registered port status callbacks successfully for node 1.
+I20260215 20:24:25.334015   419 bmv2_chassis_manager.cc:61] Adding port 1 to node 1
+I20260215 20:24:25.398043   419 bmv2_chassis_manager.cc:61] Adding port 2 to node 1
+I20260215 20:24:25.447183   419 p4_service.cc:121] Pushing the saved forwarding pipeline configs read from /tmp/s2/pipe.txt...
+[0;31mE20260215 20:24:25.447249   419 utils.cc:112] StratumErrorSpace::ERR_FILE_NOT_FOUND: /tmp/s2/pipe.txt not found.
+[m[0;31mE20260215 20:24:25.447443   419 utils.cc:68] Return Error: ReadFileToString(filename, &text) failed with StratumErrorSpace::ERR_FILE_NOT_FOUND: /tmp/s2/pipe.txt not found.
+[m[0;33mW20260215 20:24:25.447451   419 p4_service.cc:130] No saved forwarding pipeline config found at /tmp/s2/pipe.txt. This is normal when the switch is just installed and no master controller is connected yet.
+[m[0;31mE20260215 20:24:25.448551   419 hal.cc:220] Stratum external facing services are listening to 0.0.0.0:50002, localhost:40229...
+[mI20260215 20:24:25.528910   476 bmv2_chassis_manager.cc:453] State of port 1 in node 1: UP.
+I20260215 20:24:25.528978   476 bmv2_chassis_manager.cc:453] State of port 2 in node 1: UP.
+I20260215 20:24:28.447695   485 sdn_controller_manager.cc:409] New SDN connection (role_name: <default>, election_id: { low: 1 }, uri: ipv4:172.18.0.1:59010): device_id: 1 election_id { low: 1 }
+I20260215 20:24:28.448987   485 sdn_controller_manager.cc:462] New primary connection for role <default> with election ID { low: 1 }.
+I20260215 20:24:28.449036   485 p4_service.cc:621] Controller (role_name: <default>, election_id: { low: 1 }, uri: ipv4:172.18.0.1:59010) is connected as MASTER for node (aka device) with ID 1.
+[20:24:28.450] [bmv2] [W] [thread 491] [P4Runtime] p4::tmp::P4DeviceConfig is deprecated
+I20260215 20:24:28.455523   491 bmv2_switch.cc:74] P4-based forwarding pipeline config pushed successfully to node with ID 1.

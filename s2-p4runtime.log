@@ -1,0 +1,77 @@
+
+[2026-02-15 20:24:28.449] /p4.v1.P4Runtime/SetForwardingPipelineConfig
+---
+Message too long (32399 bytes)! Skipping log...
+---
+
+[2026-02-15 20:24:28.461] /p4.v1.P4Runtime/Write
+---
+device_id: 1
+election_id {
+  low: 1
+}
+updates {
+  type: INSERT
+  entity {
+    table_entry {
+      table_id: 33586574
+      match {
+        field_id: 1
+        exact {
+          value: "\n\000\000\002"
+        }
+      }
+      action {
+        action {
+          action_id: 16810081
+          params {
+            param_id: 1
+            value: "\n\024\000\002"
+          }
+        }
+      }
+    }
+  }
+}
+---
+
+[2026-02-15 20:24:28.463] /p4.v1.P4Runtime/Write
+---
+device_id: 1
+election_id {
+  low: 1
+}
+updates {
+  type: INSERT
+  entity {
+    table_entry {
+      table_id: 33586574
+      match {
+        field_id: 1
+        exact {
+          value: "\n\000\000\003"
+        }
+      }
+      action {
+        action {
+          action_id: 16810081
+          params {
+            param_id: 1
+            value: "\n\024\000\003"
+          }
+        }
+      }
+    }
+  }
+}
+---
+
+[2026-02-15 20:24:28.463] /p4.v1.P4Runtime/Read
+---
+device_id: 1
+entities {
+  table_entry {
+    table_id: 33565975
+  }
+}
+---
