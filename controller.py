@@ -354,6 +354,7 @@ class NATController(SwitchController):
         """
         print(f"[{self.switch_id}] Installing NAT configuration...")
         print(self.config)
+
         # TODO: Add logic to install NAT table entries from config
 
         # Map internal Web IPs to the external IPs
@@ -370,42 +371,33 @@ class NATController(SwitchController):
             print(f"[{self.switch_id}] Adding Rule: {internal_ip} <-> {external_ip}")
 
             # Outbound rule: Rewrite source IP
-            table_entry_src = self.p4info_helper.buildTableEntry(
-                table_name="MyIngress.t_nat_src",
-                match_fields={
-                    "hdr.ipv4.srcAddr": internal_ip
-                },
-                action_name="MyIngress.nat_rewrite_src",
-                action_params={
-                    "new_src": external_ip
-                }
+            self.switch.WriteTableEntry(
+                self.p4info_helper.buildTableEntry(
+                    table_name="MyIngress.t_nat_src",
+                    match_fields={"hdr.ipv4.srcAddr": internal_ip},
+                    action_name="MyIngress.nat_rewrite_src",
+                    action_params={"new_src": external_ip}
+                )
             )
 
             # Inbound rule: Rewrite destination IP
-            table_entry_dst = self.p4info_helper.buildTableEntry(
-                table_name="MyIngress.t_nat_dst",
-                match_fields={
-                    "hdr.ipv4.dstAddr": external_ip
-                },
-                action_name="MyIngress.nat_rewrite_dst",
-                action_params={
-                    "new_dst": internal_ip
-                }
+            self.switch.WriteTableEntry(
+                self.p4info_helper.buildTableEntry(
+                    table_name="MyIngress.t_nat_dst",
+                    match_fields={"hdr.ipv4.dstAddr": external_ip},
+                    action_name="MyIngress.nat_rewrite_dst",
+                    action_params={"new_dst": internal_ip}
+                )
             )
 
-            try:
-                self.switch.WriteTableEntry(table_entry_src)
-            except Exception as e:
-                print(f"Error writing src rule for {internal_ip}: {e}")
-
-        # --- DEBUG: Read back the table ---
-        print(f"[{self.switch_id}] --- VERIFYING TABLE STATE ---")
+        # DEBUG: Verify
+        print(f"[{self.switch_id}] Verifying table entries...")
         entries = self.read_table("MyIngress.t_nat_dst")
-        if not entries:
-            print(f"[{self.switch_id}] CRITICAL ERROR: t_nat_dst IS EMPTY!")
+        if entries:
+            print(f"[{self.switch_id}] SUCCESS: Table populated!")
         else:
-            for e in entries:
-                print(f"[{self.switch_id}] Found Entry: {e}")
+            print(
+                f"[{self.switch_id}] ERROR: Table still empty (Device ID mismatch?)")
 
         return super().configure()
 

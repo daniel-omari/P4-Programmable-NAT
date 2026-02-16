@@ -155,8 +155,7 @@ control MyIngress(inout headers hdr,
             nat_rewrite_dst;
             no_action;
         }
-        const default_action = nat_rewrite_dst(0x0a000002); // DEBUG
-        //default_action = no_action;
+        default_action = no_action;
     }
 
     apply {

@@ -39,7 +39,6 @@ tables {
   action_refs {
     id: 16823451
   }
-  const_default_action_id: 16782446
   size: 1024
 }
 actions {
