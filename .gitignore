@@ -1,0 +1,15 @@
+# Logs
+*.log
+
+# Build outputs
+p4src/build/
+
+# Temp files
+temp/
+
+# Python cache
+_pycache_/
+*pyc
+
+# OS junk
+.DS_Store
