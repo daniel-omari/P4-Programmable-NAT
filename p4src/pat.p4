@@ -122,6 +122,72 @@ control MyVerifyChecksum(inout headers hdr, inout metadata meta) {
 control MyIngress(inout headers hdr,
                   inout metadata meta,
                   inout standard_metadata_t standard_metadata) {
+    
+    // Rewrites Source IP (Home -> Internet)
+    action pat_rewrite_src(ip4_addr_t new_src) {
+        hdr.ipv4.srcAddr = new_src;
+    }
+
+    // Rewrites Destination IP (Internet -> Home)
+    action pat_rewrite_dst(ip4_addr_t new_dst) {
+        hdr.ipv4.dstAddr = new_dst;
+    }
+
+    // Drops the packet (Security for unsolicited traffic)
+    action drop() {
+        mark_to_drop(standard_metadata);
+    }
+
+    // Sends packet to the Python Controller (to learn new flows)
+    action send_to_controller() {
+        standard_metadata.egress_spec = CPU_PORT; // Overrides the default port
+    }
+
+    action no_action() {}
+
+    // Outgoing Table: Matches (SrcIP, DstIP, SrcPort, DstPort, Protocol)
+    // Keys: SrcIP, SrcPort, DstIP, DstPort, Protocol
+    table t_pat_out {
+        key = {
+            hdr.ipv4.srcAddr: exact;
+            hdr.ipv4.dstAddr: exact;
+            hdr.ipv4.protocol: exact;
+            // Ternary match allows us to match TCP ports on TCP packets
+            // and ignore them (wildcard) on UDP packets.
+            hdr.tcp.srcPort: ternary;
+            hdr.tcp.dstPort: ternary;
+            hdr.udp.srcPort: ternary;
+            hdr.udp.dstPort: ternary;
+        }
+        actions = {
+            pat_rewrite_src;
+            send_to_controller;
+            no_action;
+        }
+        // If we don't know this flow, ask the Controller!
+        default_action = send_to_controller;
+    }
+
+    // Incoming Table: Matches return traffic
+    table t_pat_in {
+        key = {
+            hdr.ipv4.srcAddr: exact;
+            hdr.ipv4.dstAddr: exact;
+            hdr.ipv4.protocol: exact;
+            hdr.tcp.srcPort: ternary;
+            hdr.tcp.dstPort: ternary;
+            hdr.udp.srcPort: ternary;
+            hdr.udp.dstPort: ternary;
+        }
+        actions = {
+            pat_rewrite_dst;
+            drop;
+            no_action;
+        }
+        // If internet sends us random junk, Drop it!
+        default_action = drop;
+    }
+
     apply {
 
         if (standard_metadata.ingress_port == 1) {
@@ -132,14 +198,28 @@ control MyIngress(inout headers hdr,
             standard_metadata.egress_spec = 1;
         }
 
-        // Commented out for compatibility with docker
-        //log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
+        // NAT Logic
+        if (hdr.ipv4.isValid()) {
+            if (standard_metadata.ingress_port == 1) {
+                // Direction: Home -> Internet
+                // If miss: default_action sends to controller (overwriting egress_spec to CPU)
+                t_pat_out.apply();;
+            } else {
+                // Direction: Internet -> Home
+                // If 'hit', it rewrites IP. If 'miss', it drops. (default_action drops)
+                t_pat_in.apply();
+            }
+        }
+
+        // Commented out for comapitbility with docker
+        // log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
 
         // Calculate L4 header length for checksum calculation in the egress pipeline
         if (hdr.ipv4.isValid()) {
             meta.l4Len = hdr.ipv4.totalLen - ((bit<16>)(hdr.ipv4.ihl) << 2);
         }
     }
+
 }
 
 /*************************************************************************

@@ -6,6 +6,7 @@ p4src/build/
 
 # Temp files
 temp/
+tmp/
 
 # Python cache
 _pycache_/

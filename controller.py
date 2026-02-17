@@ -410,22 +410,132 @@ class PATController(SwitchController):
     translating both IP addresses and port numbers for outbound connections.
     """
 
+    PUBLIC_IP = "192.168.10.2"
+    INTERNAL_PORT = 1
+    EXTERNAL_PORT = 2
+
     def handle_packet(self, packetin):
-        """
-        Custom packet handling incoming packet from the switch.
+        try:
+            # 1. Parse Packet
+            data = packetin.packet.payload
+            pkt = Ether(data)
 
-        Args:
-            packetin: P4Runtime PacketIn message containing packet data and metadata
+            if IP not in pkt:
+                return
 
-        This method can be overridden by subclasses to implement custom packet
-        processing logic. By default, it simply logs the packet details.
-        """
-        print(f"[{self.switch_id}] PACKET IN received: {str(packetin)}")
-        # Extract the raw packet payload
-        data = packetin.packet.payload
-        # Parse the Ethernet frame using Scapy
-        a = Ether(bytes(data))
-        print(f"[{self.switch_id}] Received packet: {a.summary()}")
+            ip_layer = pkt[IP]
+            protocol = int(ip_layer.proto)
+
+            # 2. Extract Ports & Filter
+            src_port = 0
+            dst_port = 0
+
+            if TCP in pkt:
+                src_port = int(pkt[TCP].sport)
+                dst_port = int(pkt[TCP].dport)
+            elif UDP in pkt:
+                src_port = int(pkt[UDP].sport)
+                dst_port = int(pkt[UDP].dport)
+            else:
+                return  # Ignore non-TCP/UDP
+
+            # Only handle traffic FROM Home Network
+            if not ip_layer.src.startswith("192.168.0."):
+                return
+
+            print(f"[{self.switch_id}] Processing Flow: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port} (Proto: {protocol})")
+
+            # 3. Dynamic Match Construction (The Fix for grpc_status:2)
+            # We start with the common fields
+            match_common = {
+                "hdr.ipv4.srcAddr": ip_layer.src,
+                "hdr.ipv4.dstAddr": ip_layer.dst,
+                "hdr.ipv4.protocol": protocol
+            }
+
+            # We ONLY add the specific protocol ports.
+            # We DO NOT add the other protocol's fields as (0,0).
+            if protocol == 6:  # TCP
+                match_common["hdr.tcp.srcPort"] = (src_port, 0xFFFF)
+                match_common["hdr.tcp.dstPort"] = (dst_port, 0xFFFF)
+            elif protocol == 17:  # UDP
+                match_common["hdr.udp.srcPort"] = (src_port, 0xFFFF)
+                match_common["hdr.udp.dstPort"] = (dst_port, 0xFFFF)
+
+            # 4. Install Outbound Rule
+            print(f"[{self.switch_id}] Installing Outbound Rule...")
+            try:
+                self.switch.WriteTableEntry(
+                    self.p4info_helper.buildTableEntry(
+                        table_name="MyIngress.t_pat_out",
+                        match_fields=match_common,
+                        action_name="MyIngress.pat_rewrite_src",
+                        action_params={"new_src": self.PUBLIC_IP},
+                        priority=1
+                    )
+                )
+            except Exception as e:
+                print(f"[{self.switch_id}] ERROR Outbound: {e}")
+
+            # 5. Install Inbound Rule
+            print(f"[{self.switch_id}] Installing Inbound Rule...")
+            try:
+                # Construct Inbound Matches (Reverse Direction)
+                match_in = {
+                    "hdr.ipv4.srcAddr": ip_layer.dst,      # Remote Server
+                    "hdr.ipv4.dstAddr": self.PUBLIC_IP,    # Our Public IP
+                    "hdr.ipv4.protocol": protocol
+                }
+
+                # Add specific ports reversed
+                if protocol == 6:  # TCP
+                    match_in["hdr.tcp.srcPort"] = (
+                        dst_port, 0xFFFF)  # Remote Dst is now Src
+                    match_in["hdr.tcp.dstPort"] = (src_port, 0xFFFF)
+                elif protocol == 17:  # UDP
+                    match_in["hdr.udp.srcPort"] = (dst_port, 0xFFFF)
+                    match_in["hdr.udp.dstPort"] = (src_port, 0xFFFF)
+
+                self.switch.WriteTableEntry(
+                    self.p4info_helper.buildTableEntry(
+                        table_name="MyIngress.t_pat_in",
+                        match_fields=match_in,
+                        action_name="MyIngress.pat_rewrite_dst",
+                        action_params={"new_dst": ip_layer.src},
+                        priority=1
+                    )
+                )
+            except Exception as e:
+                print(f"[{self.switch_id}] ERROR Inbound: {e}")
+
+            # 6. Packet Out
+            # If this fails, the table rules above should still work for the NEXT packet (retry).
+            try:
+                packet_out = self.p4info_helper.buildPacketOut(
+                    payload=bytes(data),
+                    metadata={
+                        "egress_port": 2  # INT: Port connected to WAN
+                    }
+                )
+                self.switch.PacketOut(packet_out)
+                print(f"[{self.switch_id}] PacketOut Sent.")
+            except Exception as e:
+                print(
+                    f"[{self.switch_id}] PacketOut Failed (Retrying as string...): {e}")
+                try:
+                    # Fallback for helpers that expect string
+                    packet_out = self.p4info_helper.buildPacketOut(
+                        payload=bytes(data),
+                        metadata={
+                            "egress_port": "2"
+                        }
+                    )
+                    self.switch.PacketOut(packet_out)
+                except Exception as e2:
+                    print(f"[{self.switch_id}] PacketOut Completely Failed: {e2}")
+
+        except Exception as e:
+            print(f"[{self.switch_id}] CRITICAL ERROR: {e}")
 
 
 def main(switches_config=None):
