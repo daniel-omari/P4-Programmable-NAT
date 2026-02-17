@@ -518,33 +518,32 @@ class PATController(SwitchController):
                 return
 
             # Construct RST Packet
-            # Scapy expects strings for IPs, Integers for Ports/Seq/Ack
-            ether_src = pkt[Ether].dst
-            ether_dst = pkt[Ether].src
-            ip_src = ip_layer.dst
-            ip_dst = ip_layer.src
+            src_mac = str(pkt[Ether].dst)
+            dst_mac = str(pkt[Ether].src)
+            src_ip = str(ip_layer.dst)
+            dst_ip = str(ip_layer.src)
             sport = int(tcp_layer.dport)
             dport = int(tcp_layer.sport)
-
-            # Calculate correct Sequence and Ack numbers
-            # If we are rejecting a SYN, we ACK the SYN's sequence number + 1
             ack_val = int(tcp_layer.seq) + 1
 
             # Build Packet
-            rst_pkt = Ether(src=ether_src, dst=ether_dst) / \
-                IP(src=ip_src, dst=ip_dst) / \
-                TCP(sport=sport, dport=dport, flags="RA",
-                    seq=0, ack=ack_val)
+            rst_pkt = Ether(src=src_mac, dst=dst_mac) / \
+                IP(src=src_ip, dst=dst_ip) / \
+                TCP(sport=sport, dport=dport, flags="RA", seq=0, ack=ack_val)
 
-            packet_out = self.p4info_helper.buildPacketOut(
-                payload=bytes(rst_pkt),
-                metadata={"egress_port": int(self.EXTERNAL_PORT)}
+            raw_bytes = bytes(rst_pkt)  # serialise
+
+            packet_out = self.p4info_helper.buildPacketOut(  # send PacketOut
+                payload=raw_bytes,
+                metadata={"egress_port": 2}
             )
             self.switch.PacketOut(packet_out)
-            print(f"[{self.switch_id}] Sent TCP RST to {ip_dst}")
+            print(f"[{self.switch_id}] Sent TCP RST to {dst_ip}")
 
         except Exception as e:
             print(f"Error sending RST: {e}")
+            import traceback
+            traceback.print_exc()
 
     def handle_packet(self, packetin):
         try:
@@ -572,7 +571,7 @@ class PATController(SwitchController):
             # Case 1: Outbount (Home -> Internet)
             if ip_layer.src.startswith("192.168.0."):
                 print(
-                    f"[{self.switch_id}] New Outbound Flow: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
+                    f"[{self.switch_id}] Outbound: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
 
                 tcp_mask = 65535 if protocol == 6 else 0
                 udp_mask = 65535 if protocol == 17 else 0
@@ -596,8 +595,7 @@ class PATController(SwitchController):
                         )
                     )
                 except Exception as e:
-                    print(
-                        f"[{self.switch_id}] Error installing OUTBOUND rule: {e}")
+                    pass
 
                 # Inbound Rule
                 try:
@@ -605,7 +603,7 @@ class PATController(SwitchController):
                         self.p4info_helper.buildTableEntry(
                             table_name="MyIngress.t_pat_in",
                             match_fields={
-                                "hdr.ipv4.srcAddr": (ip_layer.dst, "255.255.255.255"),
+                                "hdr.ipv4.srcAddr": ip_layer.dst,
                                 "hdr.ipv4.dstAddr": self.PUBLIC_IP,
                                 "hdr.ipv4.protocol": protocol,
                                 "hdr.tcp.srcPort": (dst_port, tcp_mask),
@@ -615,34 +613,27 @@ class PATController(SwitchController):
                             },
                             action_name="MyIngress.pat_rewrite_dst",
                             action_params={"new_dst": ip_layer.src},
-                            priority=10
+                            priority=200
                         )
                     )
                 except Exception as e:
-                    print(
-                        f"[{self.switch_id}] Error installing INBOUND rule: {e}")
+                    pass
 
                 # Forward the packet
-                packet_out = self.p4info_helper.buildPacketOut(
-                    payload=bytes(data), metadata={"egress_port": self.EXTERNAL_PORT}
-                )
-                self.switch.PacketOut(packet_out)
+                self.switch.PacketOut(self.p4info_helper.buildPacketOut(
+                    payload=bytes(data), metadata={"egress_port": 2}
+                ))
 
             # CASE 2: Incoming Traffic (Internet -> Home)
             # The packet missed the P4 tables.
             else:
                 if TCP in pkt:
                     print(
-                        f"[{self.switch_id}] Connection refused (sending RST) for {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
+                        f"[{self.switch_id}] Connection refused: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
                     self.send_tcp_rst(pkt)
-                else:
-                    print(
-                        f"[{self.switch_id}] Dropping unsolicited Packet from {ip_layer.src}")
 
         except Exception as e:
-            print(f"[{self.switch_id}] CRITICAL ERROR in handle_packet: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"[{self.switch_id}] Packet Error: {e}")
 
 
 def main(switches_config=None):
