@@ -66,6 +66,38 @@ def printGrpcError(e):
 
 app = Flask(__name__)
 
+# Task 3 API Endpoints
+
+
+@app.route('/api/nat/list', methods=['GET'])
+def get_nat_list():
+    global controllers
+    if 's1' not in controllers:
+        return jsonify({'error': 's1 not connected'}), 404
+    return jsonify(controllers['s1'].get_nat_translations())
+
+
+@app.route('/api/port-forward/list', methods=['GET'])
+def get_port_forward_list():
+    global controllers
+    if 's1' not in controllers:
+        return jsonify({'error': 's1 not connected'}), 404
+    return jsonify(controllers['s1'].port_forwarding_rules)
+
+
+@app.route('/api/port-forward/add/<internal_ip>/<int:internal_port>/<int:external_port>', methods=['GET'])
+def add_port_forward(internal_ip, internal_port, external_port):
+    global controllers
+    if 's1' not in controllers:
+        return jsonify({'error': 's1 not connected'}), 404
+
+    if controllers['s1'].add_port_forwarding_rule(internal_ip, internal_port, external_port):
+        return jsonify({'status': 'Rule added', 'rule': f"{external_port} -> {internal_ip}:{internal_port}"})
+    else:
+        return jsonify({'error': 'Failed to add rule'}), 500
+
+# ------------------------------------------------------------ #
+
 
 @app.route('/api/status', methods=['GET'])
 def get_status():
@@ -414,6 +446,12 @@ class PATController(SwitchController):
     INTERNAL_PORT = 1
     EXTERNAL_PORT = 2
 
+    def __init__(self, *args, **kwargs):
+        # Initialize the parent class (SwitchController)
+        super().__init__(*args, **kwargs)
+        # Create a list to store static port forwarding rules for the API
+        self.port_forwarding_rules = []
+
     def handle_packet(self, packetin):
         try:
             # 1. Parse Packet
@@ -426,7 +464,7 @@ class PATController(SwitchController):
             ip_layer = pkt[IP]
             protocol = int(ip_layer.proto)
 
-            # 2. Extract Ports & Filter
+            # Extract ports
             src_port = 0
             dst_port = 0
 
@@ -439,32 +477,25 @@ class PATController(SwitchController):
             else:
                 return  # Ignore non-TCP/UDP
 
-            # Only handle traffic FROM Home Network
-            if not ip_layer.src.startswith("192.168.0."):
-                return
+            if ip_layer.src.startswith("192.168.0."):
 
-            print(f"[{self.switch_id}] Processing Flow: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port} (Proto: {protocol})")
+                print(
+                    f"[{self.switch_id}] New Outbound Flow: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
 
-            # 3. Dynamic Match Construction (The Fix for grpc_status:2)
-            # We start with the common fields
-            match_common = {
-                "hdr.ipv4.srcAddr": ip_layer.src,
-                "hdr.ipv4.dstAddr": ip_layer.dst,
-                "hdr.ipv4.protocol": protocol
-            }
+                match_common = {
+                    "hdr.ipv4.srcAddr": ip_layer.src,
+                    "hdr.ipv4.dstAddr": ip_layer.dst,
+                    "hdr.ipv4.protocol": protocol
+                }
 
-            # We ONLY add the specific protocol ports.
-            # We DO NOT add the other protocol's fields as (0,0).
-            if protocol == 6:  # TCP
-                match_common["hdr.tcp.srcPort"] = (src_port, 0xFFFF)
-                match_common["hdr.tcp.dstPort"] = (dst_port, 0xFFFF)
-            elif protocol == 17:  # UDP
-                match_common["hdr.udp.srcPort"] = (src_port, 0xFFFF)
-                match_common["hdr.udp.dstPort"] = (dst_port, 0xFFFF)
+                if protocol == 6:  # TCP
+                    match_common["hdr.tcp.srcPort"] = (src_port, 0xFFFF)
+                    match_common["hdr.tcp.dstPort"] = (dst_port, 0xFFFF)
+                elif protocol == 17:  # UDP
+                    match_common["hdr.udp.srcPort"] = (src_port, 0xFFFF)
+                    match_common["hdr.udp.dstPort"] = (dst_port, 0xFFFF)
 
-            # 4. Install Outbound Rule
-            print(f"[{self.switch_id}] Installing Outbound Rule...")
-            try:
+                # Install Outbound Rule
                 self.switch.WriteTableEntry(
                     self.p4info_helper.buildTableEntry(
                         table_name="MyIngress.t_pat_out",
@@ -474,25 +505,17 @@ class PATController(SwitchController):
                         priority=1
                     )
                 )
-            except Exception as e:
-                print(f"[{self.switch_id}] ERROR Outbound: {e}")
 
-            # 5. Install Inbound Rule
-            print(f"[{self.switch_id}] Installing Inbound Rule...")
-            try:
-                # Construct Inbound Matches (Reverse Direction)
+                # Install Inbound Rule
                 match_in = {
-                    "hdr.ipv4.srcAddr": ip_layer.dst,      # Remote Server
-                    "hdr.ipv4.dstAddr": self.PUBLIC_IP,    # Our Public IP
+                    "hdr.ipv4.srcAddr": ip_layer.dst,
+                    "hdr.ipv4.dstAddr": self.PUBLIC_IP,
                     "hdr.ipv4.protocol": protocol
                 }
-
-                # Add specific ports reversed
-                if protocol == 6:  # TCP
-                    match_in["hdr.tcp.srcPort"] = (
-                        dst_port, 0xFFFF)  # Remote Dst is now Src
+                if protocol == 6:
+                    match_in["hdr.tcp.srcPort"] = (dst_port, 0xFFFF)
                     match_in["hdr.tcp.dstPort"] = (src_port, 0xFFFF)
-                elif protocol == 17:  # UDP
+                elif protocol == 17:
                     match_in["hdr.udp.srcPort"] = (dst_port, 0xFFFF)
                     match_in["hdr.udp.dstPort"] = (src_port, 0xFFFF)
 
@@ -505,34 +528,35 @@ class PATController(SwitchController):
                         priority=1
                     )
                 )
-            except Exception as e:
-                print(f"[{self.switch_id}] ERROR Inbound: {e}")
 
-            # 6. Packet Out
-            # If this fails, the table rules above should still work for the NEXT packet (retry).
-            try:
-                packet_out = self.p4info_helper.buildPacketOut(
-                    payload=bytes(data),
-                    metadata={
-                        "egress_port": 2  # INT: Port connected to WAN
-                    }
-                )
-                self.switch.PacketOut(packet_out)
-                print(f"[{self.switch_id}] PacketOut Sent.")
-            except Exception as e:
-                print(
-                    f"[{self.switch_id}] PacketOut Failed (Retrying as string...): {e}")
+                # Forward the packet
+                # If this fails, the table rules above should still work for the NEXT packet (retry).
                 try:
-                    # Fallback for helpers that expect string
                     packet_out = self.p4info_helper.buildPacketOut(
                         payload=bytes(data),
                         metadata={
-                            "egress_port": "2"
+                            "egress_port": 2  # INT: Port connected to WAN
                         }
                     )
                     self.switch.PacketOut(packet_out)
-                except Exception as e2:
-                    print(f"[{self.switch_id}] PacketOut Completely Failed: {e2}")
+
+                except Exception as e:
+                    # Fallback string retry
+                    packet_out = self.p4info_helper.buildPacketOut(
+                        payload=bytes(data),
+                        metadata={"egress_port": "2"})
+                    self.switch.PacketOut(packet_out)
+
+            # CASE 2: Incoming Traffic (Internet -> Home)
+            # The packet missed the P4 tables.
+            else:
+                if TCP in pkt:
+                    print(
+                        f"[{self.switch_id}] Connection refused (sending RST) for {ip_layer.src} -> {ip_layer.dst}")
+                    self.send_tcp_rst(pkt)
+                else:
+                    print(
+                        f"[{self.switch_id}] Dropping unsolicited UDP packet from {ip_layer.src}")
 
         except Exception as e:
             print(f"[{self.switch_id}] CRITICAL ERROR: {e}")

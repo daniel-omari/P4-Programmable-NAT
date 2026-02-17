@@ -123,24 +123,35 @@ control MyIngress(inout headers hdr,
                   inout metadata meta,
                   inout standard_metadata_t standard_metadata) {
     
-    // Rewrites Source IP (Home -> Internet)
+    // Rewrites source IP (Home -> Internet)
     action pat_rewrite_src(ip4_addr_t new_src) {
         hdr.ipv4.srcAddr = new_src;
     }
 
-    // Rewrites Destination IP (Internet -> Home)
+    // Rewrites destination IP (Internet -> Home)
     action pat_rewrite_dst(ip4_addr_t new_dst) {
         hdr.ipv4.dstAddr = new_dst;
     }
 
-    // Drops the packet (Security for unsolicited traffic)
+    // Rewrites destination IP AND Port (Internet -> Homes) - For port forwarding
+    action pat_rewrite_dst_port(ip4_addr_t new_dst, bit<16> new_port) {
+        hdr.ipv4.dstAddr = new_dst;
+        if (hdr.tcp.isValid()) {
+            hdr.tcp.dstPort = new_port;
+        }
+        if (hdr.udp.isValid()) {
+            hdr.udp.dstPort = new_port;
+        }
+    }
+
+    // Drops the packet
     action drop() {
         mark_to_drop(standard_metadata);
     }
 
     // Sends packet to the Python Controller (to learn new flows)
     action send_to_controller() {
-        standard_metadata.egress_spec = CPU_PORT; // Overrides the default port
+        standard_metadata.egress_spec = CPU_PORT; // overrides the default port
     }
 
     action no_action() {}
@@ -152,8 +163,6 @@ control MyIngress(inout headers hdr,
             hdr.ipv4.srcAddr: exact;
             hdr.ipv4.dstAddr: exact;
             hdr.ipv4.protocol: exact;
-            // Ternary match allows us to match TCP ports on TCP packets
-            // and ignore them (wildcard) on UDP packets.
             hdr.tcp.srcPort: ternary;
             hdr.tcp.dstPort: ternary;
             hdr.udp.srcPort: ternary;
@@ -164,7 +173,6 @@ control MyIngress(inout headers hdr,
             send_to_controller;
             no_action;
         }
-        // If we don't know this flow, ask the Controller!
         default_action = send_to_controller;
     }
 
@@ -181,15 +189,16 @@ control MyIngress(inout headers hdr,
         }
         actions = {
             pat_rewrite_dst;
+            pat_rewrite_dst_port;
             drop;
+            send_to_controller;
             no_action;
         }
-        // If internet sends us random junk, Drop it!
-        default_action = drop;
+        // Send to controller (to generate TCP RST if needed)
+        default_action = send_to_controller;
     }
 
     apply {
-
         if (standard_metadata.ingress_port == 1) {
             // Send packets from port 1 to port 2
             standard_metadata.egress_spec = 2;
