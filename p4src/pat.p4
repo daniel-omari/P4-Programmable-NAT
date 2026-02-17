@@ -179,7 +179,7 @@ control MyIngress(inout headers hdr,
     // Incoming Table: Matches return traffic
     table t_pat_in {
         key = {
-            hdr.ipv4.srcAddr: exact;
+            hdr.ipv4.srcAddr: ternary;
             hdr.ipv4.dstAddr: exact;
             hdr.ipv4.protocol: exact;
             hdr.tcp.srcPort: ternary;

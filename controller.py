@@ -452,6 +452,100 @@ class PATController(SwitchController):
         # Create a list to store static port forwarding rules for the API
         self.port_forwarding_rules = []
 
+    def get_nat_translations(self):
+        """Task 3: List active NAT translations."""
+        translations = []
+        try:
+            entries = self.read_table("MyIngress.t_pat_out")
+            for e in entries:
+                if 'matches' in e:
+                    translations.append(e['matches'])
+        except Exception as e:
+            print(f"Error reading tables: {e}")
+        return translations
+
+    def add_port_forwarding_rule(self, internal_ip, internal_port, external_port):
+        """Task 3: Add static Port Forwarding."""
+        try:
+            print(
+                f"[{self.switch_id}] Adding Port Forward: Public:{external_port} -> {internal_ip}:{internal_port}")
+
+            self.port_forwarding_rules.append({
+                "internal_ip": internal_ip,
+                "internal_port": internal_port,
+                "external_port": external_port
+            })
+
+            # Install Inbound Rule
+            self.switch.WriteTableEntry(
+                self.p4info_helper.buildTableEntry(
+                    table_name="MyIngress.t_pat_in",
+                    match_fields={
+                        "hdr.ipv4.srcAddr": ("0.0.0.0", "0.0.0.0"),
+                        "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
+                        "hdr.ipv4.protocol": 6,
+                        "hdr.tcp.srcPort": (0, 0),
+                        "hdr.tcp.dstPort": (int(external_port), 65535),
+                        "hdr.udp.srcPort": (0, 0),
+                        "hdr.udp.dstPort": (0, 0)
+                    },
+                    action_name="MyIngress.pat_rewrite_dst_port",
+                    action_params={
+                        "new_dst": str(internal_ip),
+                        "new_port": int(internal_port)
+                    },
+                    priority=100
+                )
+            )
+            return True
+        except Exception as e:
+            print(f"Error adding forwarding rule: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+    def send_tcp_rst(self, pkt):
+        """Task 3: Generate and send a TCP RST packet."""
+        try:
+            # Parse layers
+            if IP in pkt:
+                ip_layer = pkt[IP]
+            else:
+                return
+            if TCP in pkt:
+                tcp_layer = pkt[TCP]
+            else:
+                return
+
+            # Construct RST Packet
+            # Scapy expects strings for IPs, Integers for Ports/Seq/Ack
+            ether_src = pkt[Ether].dst
+            ether_dst = pkt[Ether].src
+            ip_src = ip_layer.dst
+            ip_dst = ip_layer.src
+            sport = int(tcp_layer.dport)
+            dport = int(tcp_layer.sport)
+
+            # Calculate correct Sequence and Ack numbers
+            # If we are rejecting a SYN, we ACK the SYN's sequence number + 1
+            ack_val = int(tcp_layer.seq) + 1
+
+            # Build Packet
+            rst_pkt = Ether(src=ether_src, dst=ether_dst) / \
+                IP(src=ip_src, dst=ip_dst) / \
+                TCP(sport=sport, dport=dport, flags="RA",
+                    seq=0, ack=ack_val)
+
+            packet_out = self.p4info_helper.buildPacketOut(
+                payload=bytes(rst_pkt),
+                metadata={"egress_port": int(self.EXTERNAL_PORT)}
+            )
+            self.switch.PacketOut(packet_out)
+            print(f"[{self.switch_id}] Sent TCP RST to {ip_dst}")
+
+        except Exception as e:
+            print(f"Error sending RST: {e}")
+
     def handle_packet(self, packetin):
         try:
             # Parse packet
@@ -464,7 +558,7 @@ class PATController(SwitchController):
             ip_layer = pkt[IP]
             protocol = int(ip_layer.proto)
 
-            # Extract ports
+            # Identify ports
             src_port = 0
             dst_port = 0
 
@@ -474,92 +568,81 @@ class PATController(SwitchController):
             elif UDP in pkt:
                 src_port = int(pkt[UDP].sport)
                 dst_port = int(pkt[UDP].dport)
-            else:
-                return  # Ignore non-TCP/UDP
 
+            # Case 1: Outbount (Home -> Internet)
             if ip_layer.src.startswith("192.168.0."):
-
                 print(
                     f"[{self.switch_id}] New Outbound Flow: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
 
-                match_common = {
-                    "hdr.ipv4.srcAddr": ip_layer.src,
-                    "hdr.ipv4.dstAddr": ip_layer.dst,
-                    "hdr.ipv4.protocol": protocol
-                }
+                tcp_mask = 65535 if protocol == 6 else 0
+                udp_mask = 65535 if protocol == 17 else 0
 
-                if protocol == 6:  # TCP
-                    match_common["hdr.tcp.srcPort"] = (src_port, 0xFFFF)
-                    match_common["hdr.tcp.dstPort"] = (dst_port, 0xFFFF)
-                elif protocol == 17:  # UDP
-                    match_common["hdr.udp.srcPort"] = (src_port, 0xFFFF)
-                    match_common["hdr.udp.dstPort"] = (dst_port, 0xFFFF)
-
-                # Install Outbound Rule
-                self.switch.WriteTableEntry(
-                    self.p4info_helper.buildTableEntry(
-                        table_name="MyIngress.t_pat_out",
-                        match_fields=match_common,
-                        action_name="MyIngress.pat_rewrite_src",
-                        action_params={"new_src": self.PUBLIC_IP},
-                        priority=1
+                # Outbound rule
+                try:
+                    self.switch.WriteTableEntry(
+                        self.p4info_helper.buildTableEntry(
+                            table_name="MyIngress.t_pat_out",
+                            match_fields={
+                                "hdr.ipv4.srcAddr": ip_layer.src,
+                                "hdr.ipv4.dstAddr": ip_layer.dst,
+                                "hdr.ipv4.protocol": protocol,
+                                "hdr.tcp.srcPort": (src_port, tcp_mask),
+                                "hdr.tcp.dstPort": (dst_port, tcp_mask),
+                                "hdr.udp.srcPort": (src_port, udp_mask),
+                                "hdr.udp.dstPort": (dst_port, udp_mask)
+                            },
+                            action_name="MyIngress.pat_rewrite_src",
+                            action_params={"new_src": self.PUBLIC_IP}
+                        )
                     )
-                )
+                except Exception as e:
+                    print(
+                        f"[{self.switch_id}] Error installing OUTBOUND rule: {e}")
 
-                # Install Inbound Rule
-                match_in = {
-                    "hdr.ipv4.srcAddr": ip_layer.dst,
-                    "hdr.ipv4.dstAddr": self.PUBLIC_IP,
-                    "hdr.ipv4.protocol": protocol
-                }
-                if protocol == 6:
-                    match_in["hdr.tcp.srcPort"] = (dst_port, 0xFFFF)
-                    match_in["hdr.tcp.dstPort"] = (src_port, 0xFFFF)
-                elif protocol == 17:
-                    match_in["hdr.udp.srcPort"] = (dst_port, 0xFFFF)
-                    match_in["hdr.udp.dstPort"] = (src_port, 0xFFFF)
-
-                self.switch.WriteTableEntry(
-                    self.p4info_helper.buildTableEntry(
-                        table_name="MyIngress.t_pat_in",
-                        match_fields=match_in,
-                        action_name="MyIngress.pat_rewrite_dst",
-                        action_params={"new_dst": ip_layer.src},
-                        priority=1
+                # Inbound Rule
+                try:
+                    self.switch.WriteTableEntry(
+                        self.p4info_helper.buildTableEntry(
+                            table_name="MyIngress.t_pat_in",
+                            match_fields={
+                                "hdr.ipv4.srcAddr": (ip_layer.dst, "255.255.255.255"),
+                                "hdr.ipv4.dstAddr": self.PUBLIC_IP,
+                                "hdr.ipv4.protocol": protocol,
+                                "hdr.tcp.srcPort": (dst_port, tcp_mask),
+                                "hdr.tcp.dstPort": (src_port, tcp_mask),
+                                "hdr.udp.srcPort": (dst_port, udp_mask),
+                                "hdr.udp.dstPort": (src_port, udp_mask)
+                            },
+                            action_name="MyIngress.pat_rewrite_dst",
+                            action_params={"new_dst": ip_layer.src},
+                            priority=10
+                        )
                     )
-                )
+                except Exception as e:
+                    print(
+                        f"[{self.switch_id}] Error installing INBOUND rule: {e}")
 
                 # Forward the packet
-                # If this fails, the table rules above should still work for the NEXT packet (retry).
-                try:
-                    packet_out = self.p4info_helper.buildPacketOut(
-                        payload=bytes(data),
-                        metadata={
-                            "egress_port": 2
-                        }
-                    )
-                    self.switch.PacketOut(packet_out)
-
-                except Exception as e:
-                    # Fallback string retry
-                    packet_out = self.p4info_helper.buildPacketOut(
-                        payload=bytes(data),
-                        metadata={"egress_port": "2"})
-                    self.switch.PacketOut(packet_out)
+                packet_out = self.p4info_helper.buildPacketOut(
+                    payload=bytes(data), metadata={"egress_port": self.EXTERNAL_PORT}
+                )
+                self.switch.PacketOut(packet_out)
 
             # CASE 2: Incoming Traffic (Internet -> Home)
             # The packet missed the P4 tables.
             else:
                 if TCP in pkt:
                     print(
-                        f"[{self.switch_id}] Connection refused (sending RST) for {ip_layer.src} -> {ip_layer.dst}")
+                        f"[{self.switch_id}] Connection refused (sending RST) for {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
                     self.send_tcp_rst(pkt)
                 else:
                     print(
-                        f"[{self.switch_id}] Dropping unsolicited UDP packet from {ip_layer.src}")
+                        f"[{self.switch_id}] Dropping unsolicited Packet from {ip_layer.src}")
 
         except Exception as e:
-            print(f"[{self.switch_id}] CRITICAL ERROR: {e}")
+            print(f"[{self.switch_id}] CRITICAL ERROR in handle_packet: {e}")
+            import traceback
+            traceback.print_exc()
 
 
 def main(switches_config=None):
