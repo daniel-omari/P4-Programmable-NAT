@@ -454,7 +454,7 @@ class PATController(SwitchController):
 
     def handle_packet(self, packetin):
         try:
-            # 1. Parse Packet
+            # Parse packet
             data = packetin.packet.payload
             pkt = Ether(data)
 
@@ -535,7 +535,7 @@ class PATController(SwitchController):
                     packet_out = self.p4info_helper.buildPacketOut(
                         payload=bytes(data),
                         metadata={
-                            "egress_port": 2  # INT: Port connected to WAN
+                            "egress_port": 2
                         }
                     )
                     self.switch.PacketOut(packet_out)
