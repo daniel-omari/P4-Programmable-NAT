@@ -481,13 +481,9 @@ class PATController(SwitchController):
                 self.p4info_helper.buildTableEntry(
                     table_name="MyIngress.t_pat_in",
                     match_fields={
-                        "hdr.ipv4.srcAddr": ("0.0.0.0", 0),
                         "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
                         "hdr.ipv4.protocol": 6,
-                        "hdr.tcp.srcPort": (0, 0),
                         "hdr.tcp.dstPort": (int(external_port), 65535),
-                        "hdr.udp.srcPort": (0, 0),
-                        "hdr.udp.dstPort": (0, 0)
                     },
                     action_name="MyIngress.pat_rewrite_dst_port",
                     action_params={
@@ -500,8 +496,6 @@ class PATController(SwitchController):
             return True
         except Exception as e:
             print(f"Error adding forwarding rule: {e}")
-            import traceback
-            traceback.print_exc()
             return False
 
     def send_tcp_rst(self, pkt):
