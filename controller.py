@@ -481,9 +481,13 @@ class PATController(SwitchController):
                 self.p4info_helper.buildTableEntry(
                     table_name="MyIngress.t_pat_in",
                     match_fields={
+                        "hdr.ipv4.srcAddr": ("0.0.0.0", 0),
                         "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
                         "hdr.ipv4.protocol": 6,
+                        "hdr.tcp.srcPort": (0, 0),
                         "hdr.tcp.dstPort": (int(external_port), 65535),
+                        "hdr.udp.srcPort": (0, 0),
+                        "hdr.udp.dstPort": (0, 0)
                     },
                     action_name="MyIngress.pat_rewrite_dst_port",
                     action_params={
@@ -531,7 +535,7 @@ class PATController(SwitchController):
 
             packet_out = self.p4info_helper.buildPacketOut(  # send PacketOut
                 payload=raw_bytes,
-                metadata={"egress_port": 2}
+                metadata={}
             )
             self.switch.PacketOut(packet_out)
             print(f"[{self.switch_id}] Sent TCP RST to {dst_ip}")
@@ -551,6 +555,8 @@ class PATController(SwitchController):
                 return
 
             ip_layer = pkt[IP]
+            src_ip = str(ip_layer.src)
+            dst_ip = str(ip_layer.dst)
             protocol = int(ip_layer.proto)
 
             # Identify ports
@@ -578,8 +584,8 @@ class PATController(SwitchController):
                         self.p4info_helper.buildTableEntry(
                             table_name="MyIngress.t_pat_out",
                             match_fields={
-                                "hdr.ipv4.srcAddr": ip_layer.src,
-                                "hdr.ipv4.dstAddr": ip_layer.dst,
+                                "hdr.ipv4.srcAddr": src_ip,
+                                "hdr.ipv4.dstAddr": dst_ip,
                                 "hdr.ipv4.protocol": protocol,
                                 "hdr.tcp.srcPort": (src_port, tcp_mask),
                                 "hdr.tcp.dstPort": (dst_port, tcp_mask),
@@ -599,8 +605,8 @@ class PATController(SwitchController):
                         self.p4info_helper.buildTableEntry(
                             table_name="MyIngress.t_pat_in",
                             match_fields={
-                                "hdr.ipv4.srcAddr": (ip_layer.dst, "255.255.255.255"),
-                                "hdr.ipv4.dstAddr": self.PUBLIC_IP,
+                                "hdr.ipv4.srcAddr": (dst_ip, 32),
+                                "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
                                 "hdr.ipv4.protocol": protocol,
                                 "hdr.tcp.srcPort": (dst_port, tcp_mask),
                                 "hdr.tcp.dstPort": (src_port, tcp_mask),
@@ -608,25 +614,22 @@ class PATController(SwitchController):
                                 "hdr.udp.dstPort": (src_port, udp_mask)
                             },
                             action_name="MyIngress.pat_rewrite_dst",
-                            action_params={"new_dst": ip_layer.src},
+                            action_params={"new_dst": src_ip},
                             priority=200
                         )
                     )
                 except Exception as e:
-                    pass
+                    print(
+                        f"[{self.switch_id}] Error installing INBOUND rule: {e}")
 
-                # Forward the packet
-                self.switch.PacketOut(self.p4info_helper.buildPacketOut(
-                    payload=bytes(data), metadata={"egress_port": 2}
-                ))
+                    print(
+                        f"[{self.switch_id}] Rules installed. Waiting for TCP Retry.")
 
             # CASE 2: Incoming Traffic (Internet -> Home)
             # The packet missed the P4 tables.
             else:
                 if TCP in pkt:
-                    print(
-                        f"[{self.switch_id}] Connection refused: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
-                    self.send_tcp_rst(pkt)
+                    print(f"[{self.switch_id}] Connection refused: {src_ip}")
 
         except Exception as e:
             print(f"[{self.switch_id}] Packet Error: {e}")
