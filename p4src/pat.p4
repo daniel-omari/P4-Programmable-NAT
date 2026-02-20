@@ -119,21 +119,47 @@ control MyVerifyChecksum(inout headers hdr, inout metadata meta) {
 **************  I N G R E S S   P R O C E S S I N G   *******************
 *************************************************************************/
 
+// -----------------------------------------------------------------------
+// Task 2 (PAT) - Ingress logic for switch s1.
+// Spec: Translate home host IPs (192.168.0.x) to the public IP (192.168.10.2)
+// for outbound TCP/UDP flows. Perform reverse translation for return traffic.
+// Drop (via controller) inbound packets with no matching established flow.
+//
+// Task 3 (Port Forwarding) - also handled here.
+// Spec: Forward inbound traffic on specific external ports to internal hosts,
+// using per-connection flow rules installed by the controller.
+// Non-IPv4 packets (e.g. ARP) pass through unmodified via the parser default.
+// -----------------------------------------------------------------------
 control MyIngress(inout headers hdr,
                   inout metadata meta,
                   inout standard_metadata_t standard_metadata) {
-    
-    // Rewrites source IP (Home -> Internet)
+
+    // Task 2: Rewrites source IP for outbound PAT (192.168.0.x -> 192.168.10.2).
     action pat_rewrite_src(ip4_addr_t new_src) {
         hdr.ipv4.srcAddr = new_src;
     }
 
-    // Rewrites destination IP (Internet -> Home)
+    // CHANGE: Rewrites source IP AND source port for port-forwarding return traffic.
+    // Needed so that cloud1 sees the reply coming from 192.168.10.2:80 (the original
+    // external port) rather than 192.168.10.2:8080 (the internal port), which would
+    // cause cloud1 to send subsequent packets to port 8080 instead of port 80.
+    action pat_rewrite_src_port(ip4_addr_t new_src, bit<16> new_port) {
+        hdr.ipv4.srcAddr = new_src;
+        if (hdr.tcp.isValid()) {
+            hdr.tcp.srcPort = new_port;
+        }
+        if (hdr.udp.isValid()) {
+            hdr.udp.srcPort = new_port;
+        }
+    }
+
+    // Task 2: Rewrites destination IP for inbound return traffic (192.168.10.2 -> 192.168.0.x).
     action pat_rewrite_dst(ip4_addr_t new_dst) {
         hdr.ipv4.dstAddr = new_dst;
     }
 
-    // Rewrites destination IP AND Port (Internet -> Homes) - For port forwarding
+    // Task 3: Rewrites destination IP AND port for port forwarding.
+    // Maps external port (e.g. 80) to the internal host:port (e.g. 192.168.0.10:8080).
     action pat_rewrite_dst_port(ip4_addr_t new_dst, bit<16> new_port) {
         hdr.ipv4.dstAddr = new_dst;
         if (hdr.tcp.isValid()) {
@@ -156,8 +182,10 @@ control MyIngress(inout headers hdr,
 
     action no_action() {}
 
-    // Outgoing Table: Matches (SrcIP, DstIP, SrcPort, DstPort, Protocol)
-    // Keys: SrcIP, SrcPort, DstIP, DstPort, Protocol
+    // Task 2 & 3: Outbound table for packets leaving the home network (port 1 -> port 2).
+    // Task 2: Per-flow rules installed by controller rewrite src IP to public IP.
+    // Task 3: Port-forwarding return rules rewrite src IP+port back to external port.
+    // Default action sends unmatched packets to the controller to install a new flow rule.
     table t_pat_out {
         key = {
             hdr.ipv4.srcAddr: exact;
@@ -170,16 +198,21 @@ control MyIngress(inout headers hdr,
         }
         actions = {
             pat_rewrite_src;
+            pat_rewrite_src_port; // CHANGE: Added to support port-forwarding return traffic src port rewrite
             send_to_controller;
             no_action;
         }
         default_action = send_to_controller;
     }
 
-    // Incoming Table: Matches return traffic
+    // Task 2 & 3: Inbound table for packets arriving from the internet (port 2 -> port 1).
+    // Task 2: Per-flow rules rewrite dst IP from public IP back to the home host.
+    // Task 3: Port-forwarding rules rewrite dst IP+port to the internal host:port.
+    // Default action sends unmatched packets to the controller (Task 2: to drop unsolicited
+    // connections; Task 3: to check port forwarding rules and send TCP RST if none match).
     table t_pat_in {
         key = {
-            hdr.ipv4.srcAddr: lpm;
+            hdr.ipv4.srcAddr: exact;
             hdr.ipv4.dstAddr: exact;
             hdr.ipv4.protocol: exact;
             hdr.tcp.srcPort: ternary;
@@ -207,15 +240,18 @@ control MyIngress(inout headers hdr,
             standard_metadata.egress_spec = 1;
         }
 
-        // NAT Logic
+        // Task 2 & 3: Apply PAT translation to IPv4 packets only.
+        // Direction is determined by ingress port: port 1 = home network, port 2 = internet.
+        // Non-IPv4 packets (e.g. ARP between routers) are forwarded unmodified.
         if (hdr.ipv4.isValid()) {
             if (standard_metadata.ingress_port == 1) {
-                // Direction: Home -> Internet
-                // If miss: default_action sends to controller (overwriting egress_spec to CPU)
-                t_pat_out.apply();;
+                // Task 2: Outbound (Home -> Internet).
+                // Hit: rewrites src IP to public IP. Miss: controller installs a new flow rule.
+                t_pat_out.apply();
             } else {
-                // Direction: Internet -> Home
-                // If 'hit', it rewrites IP. If 'miss', it drops. (default_action drops)
+                // Task 2 & 3: Inbound (Internet -> Home).
+                // Hit: rewrites dst IP back to home host. Miss: controller checks port
+                // forwarding rules (Task 3) or sends TCP RST for unsolicited connections.
                 t_pat_in.apply();
             }
         }

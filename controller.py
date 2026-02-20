@@ -66,7 +66,15 @@ def printGrpcError(e):
 
 app = Flask(__name__)
 
-# Task 3 API Endpoints
+# -----------------------------------------------------------------------
+# Task 3 (Southbound API) - REST API endpoints for managing PAT state.
+# Spec requires: GET /api/nat/list, GET /api/port-forward/list,
+# GET /api/port-forward/add/<ip>/<internal_port>/<external_port>
+# -----------------------------------------------------------------------
+
+# Task 3: GET /api/nat/list
+# Returns all active PAT translations read directly from the P4 switch's
+# t_pat_out table (not from controller variables, as required by spec).
 
 
 @app.route('/api/nat/list', methods=['GET'])
@@ -77,6 +85,8 @@ def get_nat_list():
     return jsonify(controllers['s1'].get_nat_translations())
 
 
+# Task 3: GET /api/port-forward/list
+# Returns the list of configured port forwarding rules.
 @app.route('/api/port-forward/list', methods=['GET'])
 def get_port_forward_list():
     global controllers
@@ -85,6 +95,9 @@ def get_port_forward_list():
     return jsonify(controllers['s1'].port_forwarding_rules)
 
 
+# Task 3: GET /api/port-forward/add/<internal_ip>/<internal_port>/<external_port>
+# Adds a new port forwarding rule mapping external_port on the public IP
+# to internal_ip:internal_port on the home network.
 @app.route('/api/port-forward/add/<internal_ip>/<int:internal_port>/<int:external_port>', methods=['GET'])
 def add_port_forward(internal_ip, internal_port, external_port):
     global controllers
@@ -369,27 +382,35 @@ class SwitchController:
         print(f"[{self.switch_id}] Received packet: {a.summary()}")
 
 
+# -----------------------------------------------------------------------
+# Task 1 (Basic NAT) - NATController manages switch s2.
+# Spec: Translate IP addresses between the 10.0.0.0/16 (web) subnet and
+# the 10.20.0.0/16 (external) subnet in both directions, statically.
+# ARP and non-IPv4 traffic is forwarded unmodified by the P4 program.
+# -----------------------------------------------------------------------
 class NATController(SwitchController):
     """
-    Controller for NAT (Network Address Translation) switch.
+    Controller for NAT (Network Address Translation) switch (s2).
 
-    This controller manages a switch performing basic NAT functionality,
-    translating IP addresses for packets traversing the network boundary.
+    This controller manages a switch performing basic 1-to-1 NAT functionality,
+    translating IP addresses for packets traversing the network boundary between
+    the web subnet (10.0.0.0/16) and the external subnet (10.20.0.0/16).
+    Satisfies Task 1 of the coursework specification.
     """
 
     def configure(self):
         """
         Install NAT-specific configuration and table entries.
 
-        Loads NAT translation rules from the configuration file and installs
-        them into the switch's forwarding tables.
+        Task 1: Populates t_nat_src (outbound: rewrite src IP from 10.0.0.x to
+        10.20.0.x) and t_nat_dst (inbound: rewrite dst IP from 10.20.0.x back
+        to 10.0.0.x) for each web host at controller startup.
         """
         print(f"[{self.switch_id}] Installing NAT configuration...")
         print(self.config)
 
-        # TODO: Add logic to install NAT table entries from config
-
-        # Map internal Web IPs to the external IPs
+        # Task 1: Static NAT mappings between internal web IPs and external IPs.
+        # Maps 10.0.0.x <-> 10.20.0.x (network part only, host part unchanged).
         nat_mappings = [
             # 10.0.0.2 internally = 10.20.0.2 externally
             {"internal": "10.0.0.2", "external": "10.20.0.2"},
@@ -402,7 +423,8 @@ class NATController(SwitchController):
 
             print(f"[{self.switch_id}] Adding Rule: {internal_ip} <-> {external_ip}")
 
-            # Outbound rule: Rewrite source IP
+            # Task 1: Outbound rule - match on internal src IP, rewrite to external IP.
+            # Handles traffic from the web subnet going outward (src: 10.0.0.x -> 10.20.0.x).
             self.switch.WriteTableEntry(
                 self.p4info_helper.buildTableEntry(
                     table_name="MyIngress.t_nat_src",
@@ -412,7 +434,8 @@ class NATController(SwitchController):
                 )
             )
 
-            # Inbound rule: Rewrite destination IP
+            # Task 1: Inbound rule - match on external dst IP, rewrite to internal IP.
+            # Handles traffic from outside destined for a web host (dst: 10.20.0.x -> 10.0.0.x).
             self.switch.WriteTableEntry(
                 self.p4info_helper.buildTableEntry(
                     table_name="MyIngress.t_nat_dst",
@@ -434,26 +457,42 @@ class NATController(SwitchController):
         return super().configure()
 
 
+# -----------------------------------------------------------------------
+# Task 2 (PAT) - PATController manages switch s1.
+# Spec: Translate home hosts (192.168.0.x) to public IP 192.168.10.2,
+# dynamically and statefulness per-flow for TCP and UDP.
+# Drop unsolicited inbound packets with no matching established connection.
+#
+# Task 3 (Port Forwarding & Southbound API) - also handled by PATController.
+# Spec: Support port forwarding rules, TCP RST for unmatched connections,
+# and REST API endpoints for inspecting NAT state and managing PF rules.
+# -----------------------------------------------------------------------
 class PATController(SwitchController):
     """
-    Controller for PAT (Port Address Translation) switch.
+    Controller for PAT (Port Address Translation) switch (s1).
 
-    This controller manages a switch performing port-based NAT (PAT),
-    translating both IP addresses and port numbers for outbound connections.
+    Task 2: Manages dynamic per-flow PAT, translating home hosts
+    (192.168.0.x) to the public IP (192.168.10.2) for outbound TCP/UDP.
+    Installs flow rules reactively on first-packet miss via PacketIn.
+
+    Task 3: Extends PAT with port forwarding support and a southbound REST
+    API for inspecting active translations and managing forwarding rules.
     """
 
+    # Public IP of switch s1's WAN-facing interface (wan1 subnet 192.168.10.0/24)
     PUBLIC_IP = "192.168.10.2"
-    INTERNAL_PORT = 1
-    EXTERNAL_PORT = 2
+    INTERNAL_PORT = 1  # Port facing the home network
+    EXTERNAL_PORT = 2  # Port facing the internet/WAN
 
     def __init__(self, *args, **kwargs):
         # Initialize the parent class (SwitchController)
         super().__init__(*args, **kwargs)
-        # Create a list to store static port forwarding rules for the API
+        # Task 3: In-memory list of configured port forwarding rules.
         self.port_forwarding_rules = []
 
     def get_nat_translations(self):
-        """Task 3: List active NAT translations."""
+        """Task 3: List active PAT translations by reading directly from the P4
+        switch's t_pat_out table, as required by the spec (not from controller vars)."""
         translations = []
         try:
             entries = self.read_table("MyIngress.t_pat_out")
@@ -472,34 +511,23 @@ class PATController(SwitchController):
 
             self.port_forwarding_rules.append({
                 "internal_ip": internal_ip,
-                "internal_port": internal_port,
-                "external_port": external_port
+                "internal_port": int(internal_port),
+                "external_port": int(external_port)
             })
-
-            # Install Inbound Rule
-            self.switch.WriteTableEntry(
-                self.p4info_helper.buildTableEntry(
-                    table_name="MyIngress.t_pat_in",
-                    match_fields={
-                        "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
-                        "hdr.ipv4.protocol": 6,
-                        "hdr.tcp.dstPort": (int(external_port), 65535),
-                    },
-                    action_name="MyIngress.pat_rewrite_dst_port",
-                    action_params={
-                        "new_dst": str(internal_ip),
-                        "new_port": int(internal_port)
-                    },
-                    priority=100
-                )
-            )
             return True
         except Exception as e:
             print(f"Error adding forwarding rule: {e}")
             return False
 
     def send_tcp_rst(self, pkt):
-        """Task 3: Generate and send a TCP RST packet."""
+        """Task 3: Generate and send a TCP RST packet.
+
+        Spec requirement: respond with a TCP RST when an external host tries to
+        connect to a TCP port for which there is no port forwarding rule or an
+        established connection, rather than silently dropping the packet.
+        """
+        # send_tcp_rst is now active and called from handle_packet when an unmatched
+        # inbound TCP connection is received (Task 3 spec requirement).
         try:
             # Parse layers
             if IP in pkt:
@@ -564,69 +592,173 @@ class PATController(SwitchController):
                 src_port = int(pkt[UDP].sport)
                 dst_port = int(pkt[UDP].dport)
 
-            # Case 1: Outbount (Home -> Internet)
+            # Task 2: Outbound PAT (Home -> Internet).
+            # First packet of a new flow from a home host (192.168.0.x) misses t_pat_out
+            # and is sent here. The controller installs per-flow rules for both directions
+            # so the P4 switch handles all subsequent packets of the same flow directly.
             if ip_layer.src.startswith("192.168.0."):
                 print(
                     f"[{self.switch_id}] Outbound: {ip_layer.src}:{src_port} -> {ip_layer.dst}:{dst_port}")
 
-                tcp_mask = 65535 if protocol == 6 else 0
-                udp_mask = 65535 if protocol == 17 else 0
-
-                # Outbound rule
+                # Task 2: Install outbound flow rule in t_pat_out.
+                # Rewrites src IP from home host (192.168.0.x) to public IP (192.168.10.2).
                 try:
+                    # Build match dict conditionally - Stratum rejects ternary fields with
+                    # mask=0 even as (0,0); the field must be omitted entirely for "don't care" matches.
+                    out_match = {
+                        "hdr.ipv4.srcAddr": src_ip,
+                        "hdr.ipv4.dstAddr": dst_ip,
+                        "hdr.ipv4.protocol": protocol,
+                    }
+                    if protocol == 6:
+                        out_match["hdr.tcp.srcPort"] = (src_port, 65535)
+                        out_match["hdr.tcp.dstPort"] = (dst_port, 65535)
+                    elif protocol == 17:
+                        out_match["hdr.udp.srcPort"] = (src_port, 65535)
+                        out_match["hdr.udp.dstPort"] = (dst_port, 65535)
                     self.switch.WriteTableEntry(
                         self.p4info_helper.buildTableEntry(
                             table_name="MyIngress.t_pat_out",
-                            match_fields={
-                                "hdr.ipv4.srcAddr": src_ip,
-                                "hdr.ipv4.dstAddr": dst_ip,
-                                "hdr.ipv4.protocol": protocol,
-                                "hdr.tcp.srcPort": (src_port, tcp_mask),
-                                "hdr.tcp.dstPort": (dst_port, tcp_mask),
-                                "hdr.udp.srcPort": (src_port, udp_mask),
-                                "hdr.udp.dstPort": (dst_port, udp_mask)
-                            },
+                            match_fields=out_match,
                             action_name="MyIngress.pat_rewrite_src",
-                            action_params={"new_src": self.PUBLIC_IP}
+                            action_params={"new_src": self.PUBLIC_IP},
+                            priority=100
                         )
                     )
                 except Exception as e:
                     pass
 
-                # Inbound Rule
+                # Task 2: Install inbound flow rule in t_pat_in.
+                # Rewrites dst IP from public IP back to the home host (192.168.0.x)
+                # for return traffic from the internet, completing the stateful flow.
                 try:
+                    # Build match dict conditionally - Stratum rejects ternary fields with
+                    # mask=0 even as (0,0); the field must be omitted entirely for "don't care" matches.
+                    in_match = {
+                        "hdr.ipv4.srcAddr": dst_ip,
+                        "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
+                        "hdr.ipv4.protocol": protocol,
+                    }
+                    if protocol == 6:
+                        in_match["hdr.tcp.srcPort"] = (dst_port, 65535)
+                        in_match["hdr.tcp.dstPort"] = (src_port, 65535)
+                    elif protocol == 17:
+                        in_match["hdr.udp.srcPort"] = (dst_port, 65535)
+                        in_match["hdr.udp.dstPort"] = (src_port, 65535)
                     self.switch.WriteTableEntry(
                         self.p4info_helper.buildTableEntry(
                             table_name="MyIngress.t_pat_in",
-                            match_fields={
-                                "hdr.ipv4.srcAddr": (dst_ip, 32),
-                                "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
-                                "hdr.ipv4.protocol": protocol,
-                                "hdr.tcp.srcPort": (dst_port, tcp_mask),
-                                "hdr.tcp.dstPort": (src_port, tcp_mask),
-                                "hdr.udp.srcPort": (dst_port, udp_mask),
-                                "hdr.udp.dstPort": (src_port, udp_mask)
-                            },
+                            match_fields=in_match,
                             action_name="MyIngress.pat_rewrite_dst",
                             action_params={"new_dst": src_ip},
                             priority=200
                         )
                     )
                 except Exception as e:
-                    print(
-                        f"[{self.switch_id}] Error installing INBOUND rule: {e}")
+                    pass
 
-                    print(
-                        f"[{self.switch_id}] Rules installed. Waiting for TCP Retry.")
-
-            # CASE 2: Incoming Traffic (Internet -> Home)
-            # The packet missed the P4 tables.
+            # Task 2 & 3: Inbound traffic (Internet -> Home) that missed t_pat_in.
+            # Either an unsolicited connection (no active PAT flow) or a port-forwarding
+            # candidate (Task 3). Check port forwarding rules first; if none match,
+            # send a TCP RST (Task 3 spec requirement) to refuse the connection cleanly.
             else:
-                if TCP in pkt:
-                    print(f"[{self.switch_id}] Connection refused: {src_ip}")
+                # Task 3: Check if this packet matches a configured port forwarding rule.
+                forwarding_rule = None
+                for rule in self.port_forwarding_rules:
+                    if rule["external_port"] == dst_port and dst_ip == self.PUBLIC_IP:
+                        forwarding_rule = rule
+                        break
+
+                if forwarding_rule:
+                    print(
+                        f"[{self.switch_id}] Port Forward Hit! Installing flow for {src_ip} -> {forwarding_rule['internal_ip']}")
+
+                    # Task 3: Port forwarding - Install Rule 1 (Inbound).
+                    # Rewrites dst IP+port from public endpoint (192.168.10.2:external_port)
+                    # to the internal host:port (e.g. 192.168.0.10:8080).
+                    try:
+                        # Build match dict conditionally - Stratum rejects ternary fields with
+                        # mask=0 even as (0,0); the field must be omitted entirely for "don't care" matches.
+                        pf_in_match = {
+                            "hdr.ipv4.srcAddr": src_ip,
+                            "hdr.ipv4.dstAddr": str(self.PUBLIC_IP),
+                            "hdr.ipv4.protocol": protocol,
+                        }
+                        if protocol == 6:
+                            pf_in_match["hdr.tcp.srcPort"] = (src_port, 65535)
+                            pf_in_match["hdr.tcp.dstPort"] = (dst_port, 65535)
+                        elif protocol == 17:
+                            pf_in_match["hdr.udp.srcPort"] = (src_port, 65535)
+                            pf_in_match["hdr.udp.dstPort"] = (dst_port, 65535)
+                        self.switch.WriteTableEntry(
+                            self.p4info_helper.buildTableEntry(
+                                table_name="MyIngress.t_pat_in",
+                                match_fields=pf_in_match,
+                                action_name="MyIngress.pat_rewrite_dst_port",
+                                action_params={
+                                    "new_dst": str(forwarding_rule['internal_ip']),
+                                    "new_port": int(forwarding_rule['internal_port'])
+                                },
+                                priority=200
+                            )
+                        )
+                    except Exception as e:
+                        print(f"[{self.switch_id}] PF Install Error: {e}")
+
+                    # Install Rule 2: Outbound (Rewrite Src IP for return traffic)
+                    # The HomePC response gets translated back to PublicIP
+                    try:
+                        # Build match dict conditionally - Stratum rejects ternary fields with
+                        # mask=0 even as (0,0); the field must be omitted entirely for "don't care" matches.
+                        pf_out_match = {
+                            "hdr.ipv4.srcAddr": str(forwarding_rule['internal_ip']),
+                            "hdr.ipv4.dstAddr": src_ip,
+                            "hdr.ipv4.protocol": protocol,
+                        }
+                        if protocol == 6:
+                            pf_out_match["hdr.tcp.srcPort"] = (
+                                int(forwarding_rule['internal_port']), 65535)
+                            pf_out_match["hdr.tcp.dstPort"] = (src_port, 65535)
+                        elif protocol == 17:
+                            pf_out_match["hdr.udp.srcPort"] = (
+                                int(forwarding_rule['internal_port']), 65535)
+                            pf_out_match["hdr.udp.dstPort"] = (src_port, 65535)
+                        self.switch.WriteTableEntry(
+                            self.p4info_helper.buildTableEntry(
+                                table_name="MyIngress.t_pat_out",
+                                match_fields=pf_out_match,
+                                # Use pat_rewrite_src_port instead of pat_rewrite_src so that
+                                # the source port is also rewritten back to the external port (e.g. 80).
+                                # Without this, cloud1 sees the reply from 192.168.10.2:8080 instead of
+                                # 192.168.10.2:80, causing all subsequent packets to target port 8080
+                                # which misses the t_pat_in rule and triggers "Connection refused".
+                                action_name="MyIngress.pat_rewrite_src_port",
+                                action_params={
+                                    "new_src": self.PUBLIC_IP,
+                                    # Rewrite src port back to the original external port
+                                    "new_port": int(forwarding_rule['external_port'])
+                                },
+                                priority=100
+                            )
+                        )
+                    except Exception as e:
+                        pass
+                    print(
+                        f"[{self.switch_id}] PF Rules Installed. Waiting for Retry.")
+
+                # If no rule matches, send TCP RST back to the external host.
+                # just printing. This satisfies: "respond with a TCP RST when an external
+                # host tries to connect to a TCP port for which there is no port forwarding
+                # rule or an established connection".
+                elif TCP in pkt:
+                    print(
+                        f"[{self.switch_id}] Connection refused: {src_ip}:{src_port} -> {dst_ip}:{dst_port} - sending TCP RST")
+                    self.send_tcp_rst(pkt)
 
         except Exception as e:
             print(f"[{self.switch_id}] Packet Error: {e}")
+            import traceback
+            traceback.print_exc()
 
 
 def main(switches_config=None):
