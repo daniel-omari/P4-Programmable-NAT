@@ -86,13 +86,14 @@ def get_nat_list():
 
 
 # Task 3: GET /api/port-forward/list
-# Returns the list of configured port forwarding rules.
+# Returns the list of configured port forwarding rules read from P4 tables (not controller variables).
 @app.route('/api/port-forward/list', methods=['GET'])
 def get_port_forward_list():
     global controllers
     if 's1' not in controllers:
         return jsonify({'error': 's1 not connected'}), 404
-    return jsonify(controllers['s1'].port_forwarding_rules)
+    # FIXED: Read port forwarding rules from P4 tables as required by spec
+    return jsonify(controllers['s1'].get_port_forward_rules_from_table())
 
 
 # Task 3: GET /api/port-forward/add/<internal_ip>/<internal_port>/<external_port>
@@ -227,8 +228,21 @@ class SwitchController:
                         mname = f"field_id_{mf.field_id}"
                     # decode value via the helper
                     mval = self.p4info_helper.get_match_field_value(mf)
-                    entry["matches"][mname] = decode(
-                        mval, self.p4info_helper.get_match_field_bitwidth(table_name, mf.field_id))
+                    bitwidth = self.p4info_helper.get_match_field_bitwidth(table_name, mf.field_id)
+                    
+                    # Handle ternary match fields which return tuples (value, mask)
+                    try:
+                        if isinstance(mval, tuple) and len(mval) == 2:
+                            # Ternary field: decode both value and mask
+                            decoded_value = decode(mval[0], bitwidth)
+                            decoded_mask = decode(mval[1], bitwidth)
+                            entry["matches"][mname] = (decoded_value, decoded_mask)
+                        else:
+                            # Exact/LPM field: decode normally
+                            entry["matches"][mname] = decode(mval, bitwidth)
+                    except (AttributeError, TypeError):
+                        # If decode fails, store the raw value
+                        entry["matches"][mname] = mval
 
                 # action + params
                 if te.action and te.action.action.action_id != 0:
@@ -445,7 +459,7 @@ class NATController(SwitchController):
                 )
             )
 
-        # DEBUG: Verify
+        # Task 1: Verify that NAT tables were populated successfully at startup.
         print(f"[{self.switch_id}] Verifying table entries...")
         entries = self.read_table("MyIngress.t_nat_dst")
         if entries:
@@ -502,6 +516,47 @@ class PATController(SwitchController):
         except Exception as e:
             print(f"Error reading tables: {e}")
         return translations
+
+    def get_port_forward_rules_from_table(self):
+        """Task 3: Read port forwarding rules from P4 tables (not controller variables).
+        
+        Port forwarding rules are stored in t_pat_in as entries with action pat_rewrite_dst_port.
+        These entries include inbound translation (external_port -> internal_ip:internal_port).
+        
+        Spec requirement: "the controller should implement code that retrieves the state 
+        from the P4 tables and you should not just return state stored in the controller variables."
+        """
+        rules = []
+        try:
+            entries = self.read_table("MyIngress.t_pat_in")
+            for e in entries:
+                # Port forwarding rules use the pat_rewrite_dst_port action
+                if 'action' in e and e['action'] and e['action'].get('name') == 'MyIngress.pat_rewrite_dst_port':
+                    # Extract match fields and action params
+                    matches = e.get('matches', {})
+                    params = e['action'].get('params', {})
+                    
+                    # Extract external port from the destination port match field
+                    # The match field can be either a tuple (value, mask) for ternary or just a value
+                    tcp_dst_port = matches.get('hdr.tcp.dstPort', 0)
+                    if isinstance(tcp_dst_port, (list, tuple)) and len(tcp_dst_port) > 0:
+                        external_port = tcp_dst_port[0]
+                    else:
+                        external_port = tcp_dst_port
+                    
+                    # Build rule dict matching the format used by add_port_forwarding_rule
+                    rule = {
+                        "internal_ip": params.get('new_dst', 'unknown'),
+                        "internal_port": int(params.get('new_port', 0)),
+                        "external_port": int(external_port) if external_port else 0
+                    }
+                    rules.append(rule)
+        except Exception as e:
+            print(f"Error reading port forwarding rules from table: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        return rules
 
     def add_port_forwarding_rule(self, internal_ip, internal_port, external_port):
         """Task 3: Add static Port Forwarding."""
