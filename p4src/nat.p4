@@ -118,29 +118,23 @@ control MyVerifyChecksum(inout headers hdr, inout metadata meta) {
 **************  I N G R E S S   P R O C E S S I N G   *******************
 *************************************************************************/
 
-// -----------------------------------------------------------------------
-// Task 1 (Basic NAT) - Ingress logic for switch s2.
-// Spec: Translate IP addresses between 10.0.0.0/16 (web) and 10.20.0.0/16
-// (external) in both directions using static table lookups.
-// Non-IPv4 packets (e.g. ARP) pass through unmodified via the parser default.
-// -----------------------------------------------------------------------
 control MyIngress(inout headers hdr,
                   inout metadata meta,
                   inout standard_metadata_t standard_metadata) {
 
-    // Task 1: Rewrites the source IP for outbound traffic (10.0.0.x -> 10.20.0.x).
+    // Rewrites the source IP for outgoing traffic.
     action nat_rewrite_src(ip4_addr_t new_src) {
         hdr.ipv4.srcAddr = new_src;
     }
 
-    // Task 1: Rewrites the destination IP for inbound traffic (10.20.0.x -> 10.0.0.x).
+    // Rewrites the destination IP for incoming traffic.
     action nat_rewrite_dst(ip4_addr_t new_dst) {
         hdr.ipv4.dstAddr = new_dst;
     }
 
-    action no_action() {} // default action that does nothing
+    action no_action() {}
 
-    // Task 1: Outbound table - matches on src IP and rewrites it to the external address.
+    // Outgoing traffic table: matches on src IP and rewrites it to the external address.
     // Populated at startup by NATController.configure() for each web host.
     table t_nat_src {
         key = {
@@ -153,7 +147,7 @@ control MyIngress(inout headers hdr,
         default_action = no_action;
     }
 
-    // Task 1: Inbound table - matches on dst IP and rewrites it to the internal address.
+    // Incoming traffic table: matches on dst IP and rewrites it to the internal address.
     // Populated at startup by NATController.configure() for each web host.
     table t_nat_dst {
         key = {
@@ -175,16 +169,14 @@ control MyIngress(inout headers hdr,
             standard_metadata.egress_spec = 1;
         }
 
-        // Commented out for compatibility with docker
-        //log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
+        // log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
 
-        // Task 1: Apply NAT translation to IPv4 packets only.
-        // Both tables are applied unconditionally - each will hit at most one entry
-        // per packet (a packet will either match t_nat_src or t_nat_dst, not both).
-        // Non-IPv4 packets (e.g. ARP) are forwarded unmodified since this block is skipped.
+        // Apply NAT translation to IPv4 packets only.
+        // If both tables are applied, a packet will match at most one entry in each.
+        // Non-IPv4 packets (like ARP) are forwarded unmodified.
         if (hdr.ipv4.isValid()) {
-            t_nat_src.apply(); // Task 1: rewrite src IP if packet is from the web subnet
-            t_nat_dst.apply(); // Task 1: rewrite dst IP if packet is bound for the web subnet
+            t_nat_src.apply();
+            t_nat_dst.apply();
         }
 
         // Calculate L4 header length for checksum calculation in the egress pipeline
