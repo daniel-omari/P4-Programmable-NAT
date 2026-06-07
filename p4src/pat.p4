@@ -2,10 +2,8 @@
 #include <core.p4>
 #include <v1model.p4>
 
-/*
- * Define the headers the program will recognize
- */
- #define CPU_PORT 255
+// Special egress port used to punt packets up to the controller.
+#define CPU_PORT 255
 
 /*************************************************************************
 *********************** H E A D E R S  ***********************************
@@ -128,7 +126,7 @@ control MyIngress(inout headers hdr,
         hdr.ipv4.srcAddr = new_src;
     }
 
-    // T3: Rewrites source IP AND source port for port-forwarding return traffic
+    // Rewrites source IP and source port (used for port-forwarding return traffic).
     action pat_rewrite_src_port(ip4_addr_t new_src, bit<16> new_port) {
         hdr.ipv4.srcAddr = new_src;
         if (hdr.tcp.isValid()) {
@@ -144,8 +142,8 @@ control MyIngress(inout headers hdr,
         hdr.ipv4.dstAddr = new_dst;
     }
 
-    // T3: Rewrites destination IP AND port for port forwarding.
-    // Maps external port to the internal host:port.
+    // Rewrites destination IP and port for port forwarding,
+    // mapping an external port onto the internal host:port.
     action pat_rewrite_dst_port(ip4_addr_t new_dst, bit<16> new_port) {
         hdr.ipv4.dstAddr = new_dst;
         if (hdr.tcp.isValid()) {
@@ -223,8 +221,6 @@ control MyIngress(inout headers hdr,
             standard_metadata.egress_spec = 1;
         }
 
-        // DEBUG: Commented out for docker compatibility!
-        //log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
 
         if (hdr.ipv4.isValid()) {
             if (standard_metadata.ingress_port == 1) {
@@ -258,7 +254,8 @@ control MyEgress(inout headers hdr,
 
 control MyComputeChecksum(inout headers  hdr, inout metadata meta) {
     apply { 
-        // This block do not use any if statement to check the validity of the header, as it is embedded in the update_checksum funciton.
+        // No explicit header-validity check is needed here: validity is passed as the
+        // first argument to update_checksum, so the update is skipped when the header is absent.
 
         // IPv4 checksum calculation
         update_checksum(

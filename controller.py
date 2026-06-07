@@ -10,7 +10,6 @@ from scapy.layers.inet import TCP, UDP, IP
 # Flask web framework for REST API
 from flask import Flask, jsonify
 # Standard library imports
-from logging import log
 import sys
 import argparse
 import json
@@ -66,11 +65,11 @@ app = Flask(__name__)
 
 
 # -------------------------------------------------------------------
-# Task 3: REST API endpoints for PAT state inspection and port forwarding management (reads directly from P4 tables)
+# REST API: inspect PAT state and manage port-forwarding rules (read straight from the P4 tables).
 
 @app.route('/api/nat/list', methods=['GET'])
 def get_nat_list():
-    """Task 3: Return all active PAT translations from the P4 table."""
+    """Return all active PAT translations from the P4 table."""
     global controllers
     if 's1' not in controllers:
         return jsonify({'error': 's1 not connected'}), 404
@@ -79,7 +78,7 @@ def get_nat_list():
 
 @app.route('/api/port-forward/list', methods=['GET'])
 def get_port_forward_list():
-    """Task 3: Return port forwarding rules read from the P4 table."""
+    """Return port-forwarding rules read from the P4 table."""
     global controllers
     if 's1' not in controllers:
         return jsonify({'error': 's1 not connected'}), 404
@@ -94,7 +93,7 @@ def get_port_forward_list():
     methods=['GET']
 )
 def add_port_forward(internal_ip, internal_port, external_port):
-    """Task 3: Add a new port forwarding rule."""
+    """Add a new port-forwarding rule at runtime."""
     global controllers
     if 's1' not in controllers:
         return jsonify({'error': 's1 not connected'}), 404
@@ -145,7 +144,7 @@ def get_switches():
     return jsonify(resp)
 
 
-def run_http_server(port=5000):
+def run_http_server(port=8080):
     """
     Run the Flask HTTP server in a separate thread.
     """
@@ -399,7 +398,7 @@ class NATController(SwitchController):
     """
     Controller for NAT (Network Address Translation) switch (s2).
 
-    Task 1: Manages static 1-to-1 NAT, translating IP addresses between
+    Manages static 1-to-1 NAT, translating IP addresses between
     the web subnet (10.0.0.0/16) and the external subnet (10.20.0.0/16).
     """
 
@@ -413,7 +412,7 @@ class NATController(SwitchController):
         print(f"[{self.switch_id}] Installing NAT configuration...")
         print(self.config)
 
-        # T1: Static NAT mappings
+        # Static 1-to-1 NAT mappings (internal host <-> external address).
         nat_mappings = [
             {"internal": "10.0.0.2", "external": "10.20.0.2"},
             {"internal": "10.0.0.3", "external": "10.20.0.3"},
@@ -475,11 +474,11 @@ class PATController(SwitchController):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # In-memory list of configured port forwarding rules (Task 3)
+        # In-memory list of configured port-forwarding rules.
         self.port_forwarding_rules: List[Dict] = []
 
     # -----------------------------------------------------------
-    # T3: API helper methods
+    # API helper methods
 
     # Return active PAT translations from t_pat_out table. (reads directly from the P4 switch)
     def get_nat_translations(self) -> List[Dict]:
@@ -549,7 +548,7 @@ class PATController(SwitchController):
             return False
 
     # -----------------------------------------------------------
-    # T3: TCP RST generation
+    # TCP RST generation
 
     # Sends a TCP RST back to the external host.
     # This function is called when an incoming TCP connection has no matching port-forwarding rule or established communication.
@@ -594,19 +593,21 @@ class PATController(SwitchController):
             traceback.print_exc()
 
     # -----------------------------------------------------------
-    # Task 2 & 3: Reactive packet handling
+    # Reactive packet handling
 
     # Outgoing traffic: install per-flow rules in t_pat_out and t_pat_in to translate src IP to public IP and reverse for return traffic
     # Incoming traffic: check port forwarding rules, if match install the rules, otherwise send TCP RST.
     def handle_packet(self, packetin):
         """
-        Custom packet handling incoming packet from the switch.
+        Reactively handle a packet punted to the controller.
+
+        Outbound packets (from the private 192.168.0.0/24 network) get a pair of
+        per-flow translation rules installed in t_pat_out and t_pat_in. Inbound
+        packets are matched against the configured port-forwarding rules; if none
+        match, the connection is refused with a TCP RST.
 
         Args:
-            packetin: P4Runtime PacketIn message containing packet data and metadata
-
-        This method can be overridden by subclasses to implement custom packet
-        processing logic. By default, it simply logs the packet details.
+            packetin: P4Runtime PacketIn message containing the packet and metadata
         """
         try:
             data = packetin.packet.payload
@@ -706,7 +707,7 @@ class PATController(SwitchController):
                     pass
 
             else:
-                # T3: Check port forwarding rules
+                # No outbound match: check the configured port-forwarding rules.
                 forwarding_rule = None
                 for rule in self.port_forwarding_rules:
                     if (rule["external_port"] == dst_port
@@ -835,13 +836,13 @@ def main(switches_config: List[Dict[str, Any]] | None = None):
             - address: gRPC address (e.g., '127.0.0.1:50001')
             - device_id: Device ID for the switch
             - config_file: Path to runtime config JSON file
-            - controller_class: Class to use for this switch (Switch1Controller or Switch2Controller)
+            - controller_type: which controller to use for the switch ('nat' or 'pat')
     """
     global controllers, threads
 
     # Default to single switch if no config provided (backward compatibility)
     if switches_config is None or len(switches_config) == 0:
-        log.info("Configuration file is empty or not provided, exiting....")
+        print("No switch configuration provided, exiting.")
         sys.exit(1)
 
     # Start HTTP server in a separate thread
@@ -925,7 +926,7 @@ def main(switches_config: List[Dict[str, Any]] | None = None):
 
 if __name__ == "__main__":
     # Parse command-line arguments
-    parser = argparse.ArgumentParser(description="SCC333 P4Runtime Controller")
+    parser = argparse.ArgumentParser(description="P4Runtime NAT/PAT controller")
     parser.add_argument(
         "--config",
         help="Path to controller configuration JSON file (default: controller.json)",

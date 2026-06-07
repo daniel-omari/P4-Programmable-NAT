@@ -2,10 +2,8 @@
 #include <core.p4>
 #include <v1model.p4>
 
-/*
- * Define the headers the program will recognize
- */
- #define CPU_PORT 255
+// Special egress port used to punt packets up to the controller.
+#define CPU_PORT 255
 
 /*************************************************************************
 *********************** H E A D E R S  ***********************************
@@ -169,7 +167,6 @@ control MyIngress(inout headers hdr,
             standard_metadata.egress_spec = 1;
         }
 
-        // log_msg("Packet from port {} to port {}\n", {standard_metadata.ingress_port, standard_metadata.egress_spec});
 
         // Apply NAT translation to IPv4 packets only.
         // If both tables are applied, a packet will match at most one entry in each.
@@ -203,7 +200,8 @@ control MyEgress(inout headers hdr,
 control MyComputeChecksum(inout headers  hdr, inout metadata meta) {
     apply { 
         
-        // This block do not use any if statement to check the validity of the header, as it is embedded in the update_checksum funciton.
+        // No explicit header-validity check is needed here: validity is passed as the
+        // first argument to update_checksum, so the update is skipped when the header is absent.
 
         // IPv4 checksum calculation
         update_checksum(

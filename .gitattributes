@@ -1,0 +1,10 @@
+# Normalise line endings: store everything with LF in the repo.
+# This prevents spurious whole-file diffs when the repo is checked out
+# on Windows vs. Linux/macOS.
+* text=auto eol=lf
+
+# Treat generated protobuf stubs and binaries as such.
+*.pyc binary
+*.png binary
+*.jpg binary
+*.gif binary

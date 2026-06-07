@@ -1,4 +1,5 @@
-# simple_http_ip.py
+# Minimal HTTP server run on each Mininet host: replies with the
+# client's source IP as JSON, used to verify NAT/PAT translation.
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 

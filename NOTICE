@@ -1,0 +1,21 @@
+P4-Programmable-NAT
+Copyright 2024 Daniel Omari
+
+This product includes software developed as part of a Lancaster University
+SCC.333 (Programmable Networks) coursework exercise.
+
+Portions of this project are derived from third-party work licensed under the
+Apache License, Version 2.0:
+
+  * The P4Runtime control-plane libraries under util/lib/ and the protobuf
+    definitions under proto/ are based on the P4 Language Consortium tutorials
+    (https://github.com/p4lang/tutorials), Copyright 2017-present
+    Open Networking Foundation.
+
+  * The controller scaffolding is additionally based on modifications by
+    Belma Turkovic, TU Delft Embedded and Networked Systems Group (2019),
+    themselves derived from the p4lang tutorials above.
+
+All such files retain their original copyright and license headers. Any
+modifications made for this project are likewise released under the Apache
+License, Version 2.0 (see LICENSE).
