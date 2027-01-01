@@ -16,6 +16,10 @@ Apache License, Version 2.0:
     Belma Turkovic, TU Delft Embedded and Networked Systems Group (2019),
     themselves derived from the p4lang tutorials above.
 
+  * The Mininet switch class in mininet/stratum.py is from the Stratum project
+    (https://github.com/stratum/stratum), Copyright 2018-present Open Networking
+    Foundation.
+
 All such files retain their original copyright and license headers. Any
 modifications made for this project are likewise released under the Apache
 License, Version 2.0 (see LICENSE).

@@ -1,94 +1,59 @@
-all: p4-build
+# Everything runs in Docker, so that's the only requirement besides make.
+P4C_IMG := p4lang/p4c@sha256:1254e338bd24df27ff4986b2f6a266ae78abb9179dd7accb59df9a8b6f18e298
+P4C := docker run --rm -v "$(CURDIR):/workdir" -w /workdir $(P4C_IMG) p4c-bm2-ss --arch v1model
+TEST := docker compose -f docker-compose.yml -f docker-compose.test.yml
 
-mkfile_path := $(abspath $(lastword $(MAKEFILE_LIST)))
-curr_dir := $(patsubst %/,%,$(dir $(mkfile_path)))
-PYTHONPATH := ./util/lib/
+.PHONY: help p4-build start stop restart controller mn-cli mn-log test test-network docs clean
 
-P4RT_SH_IMG := p4lang/p4runtime-sh:latest
-P4C_IMG := opennetworking/p4c:latest
-STRATUM_BMV2_IMG := opennetworking/ngsdn-tutorial:stratum_bmv2
+help:
+	@echo "make start         build everything, start the network and the controller"
+	@echo "make mn-cli        open the Mininet CLI (Ctrl-D detaches, the network keeps running)"
+	@echo "make controller    follow the controller's log"
+	@echo "make stop          stop everything"
+	@echo "make test          unit tests (needs pip install -r requirements.txt pytest)"
+	@echo "make test-network  end-to-end checks with real traffic"
 
-P4RT_SH_SHA := sha256:6ae50afb5bde620acb9473ce6cd7b990ff6cc63fe4113cf5584c8e38fe42176c
-P4C_SHA := sha256:8f9d27a6edf446c3801db621359fec5de993ebdebc6844d8b1292e369be5dfea
-STRATUM_BMV2_SHA := sha256:f31faa5e83abbb2d9cf39d28b3578f6e113225641337ec7d16d867b0667524ef
-
-NGSDN_TOPO_PY := topo.py
-
-default:
-	$(error Please specify a make target (see README.md))
-
-_docker_pull_all:
-	docker pull ${P4RT_SH_IMG}@${P4RT_SH_SHA}
-	docker tag ${P4RT_SH_IMG}@${P4RT_SH_SHA} ${P4RT_SH_IMG}
-	docker pull ${P4C_IMG}@${P4C_SHA}
-	docker tag ${P4C_IMG}@${P4C_SHA} ${P4C_IMG}
-	docker pull ${STRATUM_BMV2_IMG}@${STRATUM_BMV2_SHA}
-	docker tag ${STRATUM_BMV2_IMG}@${STRATUM_BMV2_SHA} ${STRATUM_BMV2_IMG}
-
-deps: _docker_pull_all
-
-_start:
-	$(info *** Starting Mininet (${NGSDN_TOPO_PY})... )
-	@NGSDN_TOPO_PY=${NGSDN_TOPO_PY} docker compose -f docker-compose.yml up -d
-
-start: NGSDN_TOPO_PY := topo.py
-start: _start
-
-stop: NGSDN_TOPO_PY := topo.py
-stop: _stop
-_stop:
-	$(info *** Stopping Mininet...)
-	@NGSDN_TOPO_PY=${NGSDN_TOPO_PY} docker compose -f docker-compose.yml down -t0
-
-restart: stop start
-
-controller: controller.py controller.json p4src/build/nat.json p4src/build/pat.json
-	$(info *** Starting controller...)
-	@PYTHONPATH=${PYTHONPATH} python3 controller.py
-
-mn-cli:
-	$(info *** Attaching to Mininet CLI...)
-	$(info *** To detach press Ctrl-D (Mininet will keep running))
-	-@docker attach --detach-keys "ctrl-d" $(shell docker compose ps -q mininet) || echo "*** Detached from Mininet CLI"
-
-mn-log:
-	docker logs -f mininet
+# --- P4 programs ---
 
 p4-build: p4src/build/nat.json p4src/build/pat.json
 
-p4src/build/nat.json: p4src/nat.p4
-	$(info *** Building nat.p4 program...)
+p4src/build/%.json: p4src/%.p4
 	@mkdir -p p4src/build
-	docker run --rm -v ${curr_dir}:/workdir -w /workdir ${P4C_IMG} \
-		p4c-bm2-ss --arch v1model -o p4src/build/nat.json \
-		--p4runtime-files p4src/build/nat-p4info.txt --Wdisable=unsupported --Wdisable=unused\
-		p4src/nat.p4
+	$(P4C) -o $@ --p4runtime-files p4src/build/$*-p4info.txt $<
 
-p4src/build/pat.json: p4src/pat.p4
-	$(info *** Building pat.p4 program...)
-	docker run --rm -v ${curr_dir}:/workdir -w /workdir ${P4C_IMG} \
-		p4c-bm2-ss --arch v1model -o p4src/build/pat.json \
-		--p4runtime-files p4src/build/pat-p4info.txt --Wdisable=unsupported --Wdisable=unused\
-		p4src/pat.p4
-		@echo "*** P4 program compiled successfully! Output files are in p4src/build"
+# --- Running ---
 
-p4-reload:
-	$(info *** Reloading P4 program on the switch...)
-	PYTHONPATH=${PYTHONPATH} python3 ./util/simple_controller.py -a localhost:50001 -d 1 -p tmp/simple-controller.txt -c mininet/s1-runtime.json
+start: p4-build
+	docker compose up -d --build
 
-proto-build:
-	python3 -m grpc_tools.protoc --proto_path=./proto/ proto/p4/v1/p4data.proto \
-		proto/p4/config/v1/p4info.proto proto/p4/config/v1/p4types.proto \
-		proto/google/rpc/status.proto proto/google/rpc/code.proto \
-		proto/p4/tmp/p4config.proto proto/p4/server/v1/config.proto \
-		proto/p4/v1/p4runtime.proto --python_out=./util/lib/ --grpc_python_out=./util/lib/
+stop:
+	docker compose down -t 2
 
-docs: util/lib/p4_cli/switch.py util/lib/p4_cli/helper.py
-	mkdir -p docs
-	pip3 install --break-system-packages pdoc
-	PYTHONPATH=$$PYTHONPATH:./ pdoc --output-dir ./docs util.lib.p4_cli.switch util.lib.p4_cli.helper
+restart: stop start
+
+controller:
+	docker compose logs -f controller
+
+mn-cli:
+	-@docker attach --detach-keys "ctrl-d" mininet || echo "*** Detached from the Mininet CLI"
+
+mn-log:
+	docker compose logs -f mininet
+
+# --- Tests ---
+
+test:
+	python3 -m pytest -q
+
+test-network: p4-build
+	$(TEST) up --build -t 2 --exit-code-from mininet --abort-on-container-exit; \
+	status=$$?; $(TEST) down -t 2; exit $$status
+
+# --- Other ---
+
+# API reference for the switch client library, in docs/ (needs pip install pdoc)
+docs:
+	PYTHONPATH=.:util/lib pdoc --output-dir docs util.lib.p4_cli.switch util.lib.p4_cli.helper
 
 clean:
-	rm -rf p4src/build/
-	rm -r ./tmp/
-	rmdir -p output 2>/dev/null || true
+	rm -rf p4src/build docs

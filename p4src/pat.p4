@@ -2,15 +2,40 @@
 #include <core.p4>
 #include <v1model.p4>
 
-// Special egress port used to punt packets up to the controller.
+// Many-to-one NAT (PAT / NAPT) for the home network's switch.
+// Port 1 faces the home router, port 2 faces the internet.
+
 #define CPU_PORT 255
+#define HOME_PORT 1
+#define INTERNET_PORT 2
+
+const bit<16> TYPE_IPV4 = 0x0800;
+const bit<8> PROTO_ICMP = 1;
+const bit<8> PROTO_TCP = 6;
+const bit<8> PROTO_UDP = 17;
 
 /*************************************************************************
 *********************** H E A D E R S  ***********************************
 *************************************************************************/
 
+typedef bit<9>  port_t;
 typedef bit<32> ip4_addr_t;
 typedef bit<48> mac_addr_t;
+
+// Sent to the controller in front of a packet the tables don't know.
+@controller_header("packet_in")
+header packet_in_t {
+    port_t ingress_port;
+    bit<7> _pad;
+}
+
+// Sent by the controller in front of a packet it wants forwarded.
+@controller_header("packet_out")
+header packet_out_t {
+    port_t port;
+    bit<1> translate; // 1: treat as just received on `port`. 0: send out of `port` as it is.
+    bit<6> _pad;
+}
 
 header Ethernet_t {
     mac_addr_t dstAddr;
@@ -54,16 +79,31 @@ header UDP_t {
     bit<16> checksum;
 }
 
+// ICMP echo. Pings have no ports, so the identifier plays that part (RFC 5508).
+header ICMP_echo_t {
+    bit<8>  type;
+    bit<8>  code;
+    bit<16> checksum;
+    bit<16> identifier;
+    bit<16> seqNo;
+}
+
 struct metadata {
-    bit<16>     l4Len; // checksum calculation: TCP hdr len + TCP payload len in bytes.
+    port_t  in_port;   // where the packet came from, also for packets the controller sends back
+    bit<1>  direct;    // the controller chose the output port, so skip the tables
+    bit<16> srcPort;   // the flow's ports, whichever protocol carries them
+    bit<16> dstPort;
+    bit<16> l4Len;     // checksum calculation: L4 header + payload length in bytes
 }
 
 struct headers {
-    Ethernet_t ethernet;
-    IPv4_t     ipv4;
-    TCP_t      tcp;
-    UDP_t      udp;
-
+    packet_out_t packet_out;
+    packet_in_t  packet_in;
+    Ethernet_t   ethernet;
+    IPv4_t       ipv4;
+    TCP_t        tcp;
+    UDP_t        udp;
+    ICMP_echo_t  icmp;
 }
 
 /*************************************************************************
@@ -76,32 +116,70 @@ parser MyParser(packet_in packet,
                 inout standard_metadata_t standard_metadata) {
 
     state start {
+        meta.in_port = standard_metadata.ingress_port;
+        meta.direct = 0;
+        meta.srcPort = 0;
+        meta.dstPort = 0;
+        meta.l4Len = 0;
+        transition select(standard_metadata.ingress_port) {
+            CPU_PORT: parse_packet_out;
+            default: parse_ethernet;
+        }
+    }
+
+    state parse_packet_out {
+        packet.extract(hdr.packet_out);
+        meta.in_port = hdr.packet_out.port;
+        meta.direct = ~hdr.packet_out.translate;
+        transition parse_ethernet;
+    }
+
+    state parse_ethernet {
         packet.extract(hdr.ethernet);
         transition select(hdr.ethernet.etherType) {
-            0x0800: parse_ipv4;
+            TYPE_IPV4: parse_ipv4;
             default: accept;
         }
     }
 
     state parse_ipv4 {
         packet.extract(hdr.ipv4);
-        transition select(hdr.ipv4.protocol) {
-            6: parse_tcp;
-            17: parse_udp;
+        // Only whole packets without IP options carry the L4 header at a known place.
+        // flags[0:0] is "more fragments".
+        transition select(hdr.ipv4.ihl, hdr.ipv4.flags[0:0], hdr.ipv4.fragOffset, hdr.ipv4.protocol) {
+            (5, 0, 0, PROTO_TCP): parse_tcp;
+            (5, 0, 0, PROTO_UDP): parse_udp;
+            (5, 0, 0, PROTO_ICMP): parse_icmp;
             default: accept;
         }
     }
 
     state parse_tcp {
         packet.extract(hdr.tcp);
+        meta.srcPort = hdr.tcp.srcPort;
+        meta.dstPort = hdr.tcp.dstPort;
         transition accept;
     }
 
     state parse_udp {
         packet.extract(hdr.udp);
+        meta.srcPort = hdr.udp.srcPort;
+        meta.dstPort = hdr.udp.dstPort;
         transition accept;
     }
 
+    state parse_icmp {
+        transition select(packet.lookahead<bit<8>>()) {
+            8: parse_echo; // request
+            0: parse_echo; // reply
+            default: accept;
+        }
+    }
+
+    state parse_echo {
+        packet.extract(hdr.icmp);
+        transition accept;
+    }
 }
 
 /*************************************************************************
@@ -109,7 +187,13 @@ parser MyParser(packet_in packet,
 *************************************************************************/
 
 control MyVerifyChecksum(inout headers hdr, inout metadata meta) {
-    apply {  }
+    apply {
+        verify_checksum(hdr.ipv4.isValid() && hdr.ipv4.ihl == 5,
+            { hdr.ipv4.version, hdr.ipv4.ihl, hdr.ipv4.tos, hdr.ipv4.totalLen,
+              hdr.ipv4.identification, hdr.ipv4.flags, hdr.ipv4.fragOffset,
+              hdr.ipv4.ttl, hdr.ipv4.protocol, hdr.ipv4.srcAddr, hdr.ipv4.dstAddr },
+            hdr.ipv4.hdrChecksum, HashAlgorithm.csum16);
+    }
 }
 
 
@@ -121,121 +205,118 @@ control MyIngress(inout headers hdr,
                   inout metadata meta,
                   inout standard_metadata_t standard_metadata) {
 
-    // Rewrites source IP for outbound PAT
-    action pat_rewrite_src(ip4_addr_t new_src) {
-        hdr.ipv4.srcAddr = new_src;
-    }
+    // Packets per flow. The controller reads these to find flows that have gone quiet.
+    direct_counter(CounterType.packets) c_pat_out;
+    direct_counter(CounterType.packets) c_pat_in;
 
-    // Rewrites source IP and source port (used for port-forwarding return traffic).
-    action pat_rewrite_src_port(ip4_addr_t new_src, bit<16> new_port) {
+    // Outbound: the private source becomes the public IP and the flow's public port.
+    action pat_rewrite_src(ip4_addr_t new_src, bit<16> new_port) {
         hdr.ipv4.srcAddr = new_src;
         if (hdr.tcp.isValid()) {
             hdr.tcp.srcPort = new_port;
-        }
-        if (hdr.udp.isValid()) {
+        } else if (hdr.udp.isValid()) {
             hdr.udp.srcPort = new_port;
+        } else if (hdr.icmp.isValid()) {
+            hdr.icmp.identifier = new_port;
         }
+        c_pat_out.count();
     }
 
-    // Rewrites destination IP for inbound return traffic
-    action pat_rewrite_dst(ip4_addr_t new_dst) {
-        hdr.ipv4.dstAddr = new_dst;
-    }
-
-    // Rewrites destination IP and port for port forwarding,
-    // mapping an external port onto the internal host:port.
-    action pat_rewrite_dst_port(ip4_addr_t new_dst, bit<16> new_port) {
+    // Inbound: the public IP and port become the private host and port again.
+    // Return traffic and port forwarding both use this.
+    action pat_rewrite_dst(ip4_addr_t new_dst, bit<16> new_port) {
         hdr.ipv4.dstAddr = new_dst;
         if (hdr.tcp.isValid()) {
             hdr.tcp.dstPort = new_port;
-        }
-        if (hdr.udp.isValid()) {
+        } else if (hdr.udp.isValid()) {
             hdr.udp.dstPort = new_port;
+        } else if (hdr.icmp.isValid()) {
+            hdr.icmp.identifier = new_port;
         }
+        c_pat_in.count();
     }
 
     action drop() {
         mark_to_drop(standard_metadata);
     }
 
-    // Sends packet to the controller for reactive flow installation
+    // First packet of an unknown flow: let the controller decide.
     action send_to_controller() {
         standard_metadata.egress_spec = CPU_PORT;
+        hdr.packet_in.setValid();
+        hdr.packet_in.ingress_port = meta.in_port;
+        hdr.packet_in._pad = 0;
     }
 
-    action no_action() {}
-
-    // Outbound table (port 1 -> port 2)
-    // Per-flow rules rewrite src IP to the public IP
-    // Port-forwarding return rules also rewrite src port
-    // Default: send to controller to install a new flow rule
     table t_pat_out {
         key = {
             hdr.ipv4.srcAddr: exact;
             hdr.ipv4.dstAddr: exact;
             hdr.ipv4.protocol: exact;
-            hdr.tcp.srcPort: ternary;
-            hdr.tcp.dstPort: ternary;
-            hdr.udp.srcPort: ternary;
-            hdr.udp.dstPort: ternary;
+            meta.srcPort: exact;
+            meta.dstPort: exact;
         }
         actions = {
             pat_rewrite_src;
-            pat_rewrite_src_port;
-            send_to_controller;
-            no_action;
+            @defaultonly send_to_controller;
         }
-        default_action = send_to_controller;
+        const default_action = send_to_controller;
+        counters = c_pat_out;
+        size = 8192;
     }
 
-    // Inbound table (2 -> 1)
-    // Per-flow rules rewrite dst IP back to the home host
-    // Port-forwarding rules rewrite dst IP+port to the internal host:port
-    // Default: send to controller, check port forwarding / send TCP RST
     table t_pat_in {
         key = {
             hdr.ipv4.srcAddr: exact;
             hdr.ipv4.dstAddr: exact;
             hdr.ipv4.protocol: exact;
-            hdr.tcp.srcPort: ternary;
-            hdr.tcp.dstPort: ternary;
-            hdr.udp.srcPort: ternary;
-            hdr.udp.dstPort: ternary;
+            meta.srcPort: exact;
+            meta.dstPort: exact;
         }
         actions = {
             pat_rewrite_dst;
-            pat_rewrite_dst_port;
-            drop;
-            send_to_controller;
-            no_action;
+            @defaultonly send_to_controller;
         }
-        default_action = send_to_controller;
+        const default_action = send_to_controller;
+        counters = c_pat_in;
+        size = 8192;
     }
 
     apply {
-        if (standard_metadata.ingress_port == 1) {
-            // Send packets from port 1 to port 2
-            standard_metadata.egress_spec = 2;
+        hdr.packet_out.setInvalid();
+
+        if (standard_metadata.checksum_error == 1) {
+            drop();
+        } else if (meta.direct == 1) {
+            standard_metadata.egress_spec = meta.in_port;
         } else {
-            // Send packet from port 2 to port 1
-            standard_metadata.egress_spec = 1;
-        }
-
-
-        if (hdr.ipv4.isValid()) {
-            if (standard_metadata.ingress_port == 1) {
-                t_pat_out.apply();
+            if (meta.in_port == HOME_PORT) {
+                standard_metadata.egress_spec = INTERNET_PORT;
             } else {
-                t_pat_in.apply();
+                standard_metadata.egress_spec = HOME_PORT;
+            }
+
+            if (hdr.ipv4.isValid()) {
+                if (hdr.tcp.isValid() || hdr.udp.isValid() || hdr.icmp.isValid()) {
+                    if (meta.in_port == HOME_PORT) {
+                        if (hdr.icmp.isValid()) { meta.srcPort = hdr.icmp.identifier; }
+                        t_pat_out.apply();
+                    } else {
+                        if (hdr.icmp.isValid()) { meta.dstPort = hdr.icmp.identifier; }
+                        t_pat_in.apply();
+                    }
+                } else {
+                    // Nothing to tell its flow by (a fragment, other protocols), so a
+                    // private address would leak out or an unsolicited packet get in.
+                    drop();
+                }
             }
         }
 
-        // Calculate L4 header length for checksum calculation in the egress pipeline
         if (hdr.ipv4.isValid()) {
             meta.l4Len = hdr.ipv4.totalLen - ((bit<16>)(hdr.ipv4.ihl) << 2);
         }
     }
-
 }
 
 /*************************************************************************
@@ -253,62 +334,34 @@ control MyEgress(inout headers hdr,
 *************************************************************************/
 
 control MyComputeChecksum(inout headers  hdr, inout metadata meta) {
-    apply { 
-        // No explicit header-validity check is needed here: validity is passed as the
-        // first argument to update_checksum, so the update is skipped when the header is absent.
-
-        // IPv4 checksum calculation
+    apply {
+        // Each update is skipped when its header isn't valid (the first argument).
         update_checksum(
-            hdr.ipv4.isValid(),
-            { hdr.ipv4.version,
-              hdr.ipv4.ihl,
-              hdr.ipv4.tos,
-              hdr.ipv4.totalLen,
-              hdr.ipv4.identification,
-              hdr.ipv4.flags,
-              hdr.ipv4.fragOffset,
-              hdr.ipv4.ttl,
-              hdr.ipv4.protocol,
-              hdr.ipv4.srcAddr,
-              hdr.ipv4.dstAddr },
-            hdr.ipv4.hdrChecksum,
-            HashAlgorithm.csum16);
+            hdr.ipv4.isValid() && hdr.ipv4.ihl == 5,
+            { hdr.ipv4.version, hdr.ipv4.ihl, hdr.ipv4.tos, hdr.ipv4.totalLen,
+              hdr.ipv4.identification, hdr.ipv4.flags, hdr.ipv4.fragOffset,
+              hdr.ipv4.ttl, hdr.ipv4.protocol, hdr.ipv4.srcAddr, hdr.ipv4.dstAddr },
+            hdr.ipv4.hdrChecksum, HashAlgorithm.csum16);
 
-        // TCP checksum calculation
-        update_checksum_with_payload(hdr.tcp.isValid(),
-            { hdr.ipv4.srcAddr,
-                hdr.ipv4.dstAddr,
-                8w0,
-                hdr.ipv4.protocol,
-                meta.l4Len,
-                hdr.tcp.srcPort,
-                hdr.tcp.dstPort,
-                hdr.tcp.seqNo,
-                hdr.tcp.ackNo,
-                hdr.tcp.dataOffset,
-                hdr.tcp.res,
-                hdr.tcp.ecn,
-                hdr.tcp.ctrl,
-                hdr.tcp.window,
-                16w0,
-                hdr.tcp.urgentPtr
-            },
+        update_checksum_with_payload(
+            hdr.tcp.isValid(),
+            { hdr.ipv4.srcAddr, hdr.ipv4.dstAddr, 8w0, hdr.ipv4.protocol, meta.l4Len,
+              hdr.tcp.srcPort, hdr.tcp.dstPort, hdr.tcp.seqNo, hdr.tcp.ackNo,
+              hdr.tcp.dataOffset, hdr.tcp.res, hdr.tcp.ecn, hdr.tcp.ctrl,
+              hdr.tcp.window, 16w0, hdr.tcp.urgentPtr },
             hdr.tcp.checksum, HashAlgorithm.csum16);
 
-            // UDP checksum calculation
-            update_checksum_with_payload(hdr.udp.isValid(),
-                { hdr.ipv4.srcAddr,
-                    hdr.ipv4.dstAddr,
-                    8w0,
-                    hdr.ipv4.protocol,
-                    meta.l4Len,
-                    hdr.udp.srcPort,
-                    hdr.udp.dstPort,
-                    hdr.udp.length_,
-                    16w0 // checksum
-                },
-                hdr.udp.checksum, HashAlgorithm.csum16);      
+        // A UDP checksum of zero means "not used", so leave those alone.
+        update_checksum_with_payload(
+            hdr.udp.isValid() && hdr.udp.checksum != 0,
+            { hdr.ipv4.srcAddr, hdr.ipv4.dstAddr, 8w0, hdr.ipv4.protocol, meta.l4Len,
+              hdr.udp.srcPort, hdr.udp.dstPort, hdr.udp.length_, 16w0 },
+            hdr.udp.checksum, HashAlgorithm.csum16);
 
+        update_checksum_with_payload(
+            hdr.icmp.isValid(),
+            { hdr.icmp.type, hdr.icmp.code, 16w0, hdr.icmp.identifier, hdr.icmp.seqNo },
+            hdr.icmp.checksum, HashAlgorithm.csum16);
     }
 }
 
@@ -318,12 +371,14 @@ control MyComputeChecksum(inout headers  hdr, inout metadata meta) {
 
 control MyDeparser(packet_out packet, in headers hdr) {
     apply {
-		// parsed headers have to be added again into the packet
+        // Only valid headers are emitted, so packet_in is added for the controller alone.
+        packet.emit(hdr.packet_in);
         packet.emit(hdr.ethernet);
         packet.emit(hdr.ipv4);
         packet.emit(hdr.tcp);
         packet.emit(hdr.udp);
-	}
+        packet.emit(hdr.icmp);
+    }
 }
 
 /*************************************************************************
@@ -331,10 +386,10 @@ control MyDeparser(packet_out packet, in headers hdr) {
 *************************************************************************/
 
 V1Switch(
-	MyParser(),
-	MyVerifyChecksum(),
-	MyIngress(),
-	MyEgress(),
-	MyComputeChecksum(),
-	MyDeparser()
+    MyParser(),
+    MyVerifyChecksum(),
+    MyIngress(),
+    MyEgress(),
+    MyComputeChecksum(),
+    MyDeparser()
 ) main;

@@ -1,3 +1,5 @@
 {
-  "multicast_group_entries": []
+  "public_ip": "192.168.10.2",
+  "home_network": "192.168.0.0/24",
+  "idle_timeout_seconds": { "tcp": 300, "udp": 60, "icmp": 30 }
 }
