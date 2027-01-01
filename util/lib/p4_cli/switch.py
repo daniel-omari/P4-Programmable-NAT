@@ -239,7 +239,7 @@ class SwitchConnection(object):
         else:
             self.client_stub.Write(request)
 
-    def ReadTableEntries(self, table_id=None, dry_run=False):
+    def ReadTableEntries(self, table_id=None, dry_run=False, with_counters=False):
         """Read table entries from the device.
 
         Queries the switch for all table entries, optionally filtered by table ID.
@@ -248,6 +248,8 @@ class SwitchConnection(object):
             table_id (int, optional): Specific table ID to read. If None, reads all
                 tables. Defaults to None.
             dry_run (bool, optional): If True, print request without sending.
+                Defaults to False.
+            with_counters (bool, optional): Also read each entry's direct counter.
                 Defaults to False.
 
         Yields:
@@ -261,6 +263,8 @@ class SwitchConnection(object):
             table_entry.table_id = table_id
         else:
             table_entry.table_id = 0
+        if with_counters:
+            table_entry.counter_data.SetInParent()
         if dry_run:
             print("P4Runtime Read:", request)
         else:

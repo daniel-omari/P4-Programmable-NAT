@@ -1,0 +1,6 @@
+# Runs mininet/check.py instead of the Mininet CLI: make test-network
+services:
+  mininet:
+    command: ["--test"]
+    tty: false
+    stdin_open: false

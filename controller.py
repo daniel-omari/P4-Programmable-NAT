@@ -3,944 +3,444 @@
 # TU Delft Embedded and Networked Systems Group.
 # NOTICE: THIS FILE IS BASED ON https://github.com/p4lang/tutorials/tree/master/exercises/p4runtime, BUT WAS MODIFIED UNDER COMPLIANCE
 # WITH THE APACHE 2.0 LICENCE FROM THE ORIGINAL WORK.
+"""P4Runtime control plane for the NAT and PAT switches, with a small REST API."""
+from __future__ import annotations
 
-# Packet parsing and manipulation
-from scapy.layers.l2 import Ether
-from scapy.layers.inet import TCP, UDP, IP
-# Flask web framework for REST API
-from flask import Flask, jsonify
-# Standard library imports
-import sys
 import argparse
+import ipaddress
 import json
+import logging
 import os
-from threading import Thread
+import sys
 import time
-# Types
-from typing import Any, List, Dict
-# gRPC for P4Runtime communication
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import RLock, Thread
+
 import grpc
+from flask import Flask, jsonify, request
+from scapy.layers.inet import ICMP, IP, TCP, UDP
+from scapy.layers.l2 import Ether
 
-# Add util directories to Python path to enable imports of P4Runtime libraries
-# This allows us to import custom P4 helper modules from the util directory
-sys.path.append(os.path.join(os.path.dirname(
-    os.path.abspath(__file__)), "util/"))
-sys.path.append(os.path.join(os.path.dirname(
-    os.path.abspath(__file__)), "."))
-sys.path.append(os.path.join(os.path.dirname(
-    os.path.abspath(__file__)), "util/lib/"))
+from ports import NoFreePort, PortPool
 
-# P4 Runtime utilities
-import util.lib.p4_cli.helper as helper   # nopep8
-from util.lib.p4_cli.switch import ShutdownAllSwitchConnections   # nopep8
-import util.lib.p4_cli.bmv2 as bmv2   # nopep8
-from util.lib.p4_cli.convert import encodeNum, decode   # nopep8
-import util.lib.p4.config.v1.p4info_pb2   # nopep8
+ROOT = Path(__file__).resolve().parent
+# The generated protobuf modules import each other as `p4...`, from inside util/lib.
+sys.path[:0] = [str(ROOT), str(ROOT / "util" / "lib")]
 
+from util.lib.p4_cli import bmv2, helper
+from util.lib.p4_cli.convert import decode, encodeNum
+from util.lib.p4_cli.switch import ShutdownAllSwitchConnections
 
-# Global state: stores active switch controllers indexed by switch_id
-controllers = {}
-
-# Global state: stores all controller threads for packet processing
-threads = []
-
-
-def printGrpcError(e):
-    """
-    Print detailed gRPC error information for debugging.
-
-    Args:
-        e: gRPC RpcError exception containing error details
-
-    Outputs error message, status code, and traceback location to stdout.
-    """
-    print("gRPC Error:", e.details(), end="")
-    status_code = e.code()
-    print("(%s)" % status_code.name, end="")
-    traceback = sys.exc_info()[2]
-    print("[%s:%d]" % (traceback.tb_frame.f_code.co_filename, traceback.tb_lineno))
-
-
-app = Flask(__name__)
-
-
-# -------------------------------------------------------------------
-# REST API: inspect PAT state and manage port-forwarding rules (read straight from the P4 tables).
-
-@app.route('/api/nat/list', methods=['GET'])
-def get_nat_list():
-    """Return all active PAT translations from the P4 table."""
-    global controllers
-    if 's1' not in controllers:
-        return jsonify({'error': 's1 not connected'}), 404
-    return jsonify(controllers['s1'].get_nat_translations())
-
-
-@app.route('/api/port-forward/list', methods=['GET'])
-def get_port_forward_list():
-    """Return port-forwarding rules read from the P4 table."""
-    global controllers
-    if 's1' not in controllers:
-        return jsonify({'error': 's1 not connected'}), 404
-    return jsonify(
-        controllers['s1'].get_port_forward_rules_from_table()
-    )
-
-
-@app.route(
-    '/api/port-forward/add/<internal_ip>/<int:internal_port>'
-    '/<int:external_port>',
-    methods=['GET']
-)
-def add_port_forward(internal_ip, internal_port, external_port):
-    """Add a new port-forwarding rule at runtime."""
-    global controllers
-    if 's1' not in controllers:
-        return jsonify({'error': 's1 not connected'}), 404
-    if controllers['s1'].add_port_forwarding_rule(
-        internal_ip, internal_port, external_port
-    ):
-        return jsonify({
-            'status': 'Rule added',
-            'rule': f"{external_port} -> "
-                    f"{internal_ip}:{internal_port}"
-        })
-    else:
-        return jsonify({'error': 'Failed to add rule'}), 500
-
-# -------------------------------------------------------------------
-
-
-@app.route('/api/status', methods=['GET'])
-def get_status():
-    """Simple health endpoint to verify controller/API are running."""
-    return jsonify({
-        'status': 'Controller is running',
-        'switches_connected': len(controllers)
-    })
-
-
-@app.route('/api/switches', methods=['GET'])
-def get_switches():
-    """
-    Returns information about all connected switches.
-
-    Returns:
-        JSON array containing switch information (switch_id, address, device_id).
-    """
-    global controllers
-    resp = []
-
-    for switch_id, controller in controllers.items():
-        resp.append({
-            'switch_id': switch_id,
-            'address': controller.address,
-            'device_id': controller.device_id
-        })
-
-    if len(resp) == 0:
-        return jsonify([]), 203
-
-    return jsonify(resp)
-
-
-def run_http_server(port=8080):
-    """
-    Run the Flask HTTP server in a separate thread.
-    """
-    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
+log = logging.getLogger("controller")
+PROTOCOLS = {1: "icmp", 6: "tcp", 17: "udp"}
 
 
 class SwitchController:
-    """
-    Base class for switch controller with packet learning logic.
-
-    This class manages the connection to a P4 programmable switch via P4Runtime,
-    handles switch configuration, and processes incoming packets.
-    """
+    """Connects to one switch, installs its P4 program and handles the packets it sends up."""
 
     def __init__(self, switch_id: str, address: str, device_id: int, p4info_helper, config: dict):
-        """
-        Initialize the switch controller.
-
-        Args:
-            switch_id: Unique identifier for the switch (e.g., 's1', 's2')
-            address: gRPC server address for P4Runtime (e.g., '127.0.0.1:50001')
-            device_id: Numeric device identifier for the switch
-            p4info_helper: Helper object for P4Info file parsing
-            config: Configuration dictionary loaded from JSON
-        """
         self.switch_id = switch_id
         self.address = address
         self.device_id = device_id
         self.p4info_helper = p4info_helper
         self.config = config
-        # Will hold the P4Runtime connection object
         self.switch: bmv2.Bmv2SwitchConnection | None = None
-        self.smac: List[str] = []  # Source MAC address learning table
 
-    def connect(self):
-        """Establish connection to the switch."""
-        self.switch = bmv2.Bmv2SwitchConnection(
-            name=self.switch_id,
-            address=self.address,
-            device_id=self.device_id,
-            proto_dump_file=f"{self.switch_id}-p4runtime.log",
-        )
-        return self.switch
+    def connect(self, timeout: float = 60) -> None:
+        """Wait for the switch to come up, then become its primary controller."""
+        self.switch = bmv2.Bmv2SwitchConnection(self.switch_id, self.address, self.device_id)
+        grpc.channel_ready_future(self.switch.channel).result(timeout=timeout)
+        reply = self.switch.MasterArbitrationUpdate()
+        if reply is None or reply.arbitration.status.code != 0:
+            raise RuntimeError(f"{self.switch_id} already has another controller")
 
-    def read_table(self, table_name: str):
-        """
-        This method reads all entries from a specified table on the switch and decodes them into a human-readable format.
+    def setup(self, bmv2_file_path: str) -> None:
+        self.switch.SetForwardingPipelineConfig(
+            p4info=self.p4info_helper.p4info, bmv2_json_file_path=bmv2_file_path)
+        log.info("[%s] P4 program installed", self.switch_id)
+        self.configure()
 
-        Args:
-            table_name: Name of the table to read entries from
-        Returns:
-            A list of dictionaries, each representing a table entry with fields:
-            - is_default: Boolean indicating if this is the default entry
-            - priority: Priority of the entry (if applicable)
-            - matches: Dictionary of match field names and their decoded values
-            - action: Dictionary containing action name and parameters (if applicable)
-        """
-        table_id = self.p4info_helper.get_tables_id(table_name)
-        entries = []
-        for response in self.switch.ReadTableEntries(table_id=table_id):
+    def configure(self) -> None:
+        """Install the entries the switch needs from the start. Subclasses fill this in."""
+
+    def entry(self, table: str, match: dict, action: str | None = None, params: dict | None = None):
+        return self.p4info_helper.buildTableEntry(
+            table_name=f"MyIngress.{table}", match_fields=match,
+            action_name=f"MyIngress.{action}" if action else None, action_params=params)
+
+    def read_table(self, table: str) -> list[dict]:
+        """Every entry in a table: its match fields, action parameters and packet counter."""
+        name = f"MyIngress.{table}"
+        info, entries = self.p4info_helper, []
+        for response in self.switch.ReadTableEntries(info.get_tables_id(name), with_counters=True):
             for entity in response.entities:
-                te = entity.table_entry
-                entry = {
-                    "is_default": te.is_default_action,
-                    "priority": te.priority if te.priority else None,
-                    "matches": {},
-                    "action": None,
-                }
-
-                # matches
-                for mf in te.match:
-                    # get human name for the match field
-                    try:
-                        mname = self.p4info_helper.get_match_field_name(
-                            table_name, mf.field_id)
-                    except Exception:
-                        mname = f"field_id_{mf.field_id}"
-                    # decode value via the helper
-                    mval = self.p4info_helper.get_match_field_value(mf)
-                    bitwidth = self.p4info_helper.get_match_field_bitwidth(
-                        table_name, mf.field_id)
-
-                    # Handle ternary match fields which return
-                    # tuples (value, mask) instead of plain bytes
-                    try:
-                        if isinstance(mval, tuple) and len(mval) == 2:
-                            decoded_value = decode(mval[0], bitwidth)
-                            decoded_mask = decode(mval[1], bitwidth)
-                            entry["matches"][mname] = (
-                                decoded_value, decoded_mask
-                            )
-                        else:
-                            entry["matches"][mname] = decode(
-                                mval, bitwidth)
-                    except (AttributeError, TypeError):
-                        entry["matches"][mname] = mval
-
-                # action + params
-                if te.action and te.action.action.action_id != 0:
-                    aid = te.action.action.action_id
-                    aname = self.p4info_helper.get_actions_name(aid)
-                    params = {}
-                    for p in te.action.action.params:
-                        try:
-                            pname = self.p4info_helper.get_action_param_name(
-                                aname, p.param_id)
-                        except Exception:
-                            pname = f"param_{p.param_id}"
-                        params[pname] = decode(p.value, self.p4info_helper.get_action_param_bitwidth(
-                            aname, p.param_id))  # raw bytes; decode as needed
-                    entry["action"] = {"name": aname, "params": params}
-
-                entries.append(entry)
+                row = entity.table_entry
+                if not row.match:
+                    continue
+                action = row.action.action
+                action_name = info.get_actions_name(action.action_id)
+                entries.append({
+                    "match": {info.get_match_field_name(name, m.field_id): decode(
+                        info.get_match_field_value(m), info.get_match_field_bitwidth(name, m.field_id))
+                        for m in row.match},
+                    "params": {info.get_action_param_name(action_name, p.param_id): decode(
+                        p.value, info.get_action_param_bitwidth(action_name, p.param_id))
+                        for p in action.params},
+                    "packets": row.counter_data.packet_count,
+                })
         return entries
 
-    def configure(self):
-        """
-        Configure the switch with initial table entries and runtime settings.
-
-        This method can be overridden by subclasses to install initial table entries,
-        create multicast groups, or perform other switch-specific configuration.
-        By default, no configuration is performed.
-        """
-        return
-
-    def setup(self, bmv2_file_path: str):
-        """
-        Set up the switch with P4 program and configuration.
-
-        Args:
-            bmv2_file_path: Path to the compiled P4 program (BMv2 JSON file)
-
-        Raises:
-            grpc.RpcError: If connection fails or election ID is already in use
-        """
-        # Establish gRPC connection and set master arbitration update
-        # This ensures this controller has primary control of the switch
+    def run(self) -> None:
+        """Handle packets until the connection closes. One bad packet doesn't stop the loop."""
         try:
-            MasterArbitrationUpdate = self.switch.MasterArbitrationUpdate()
-            print(
-                f"[{self.switch_id}] MasterArbitrationUpdate: {MasterArbitrationUpdate}")
-            if MasterArbitrationUpdate is None:
-                print(f"[{self.switch_id}] Failed to establish the connection")
+            for message in self.switch.stream_msg_resp:
+                if message.HasField("error"):
+                    log.warning("[%s] switch reported: %s", self.switch_id, message.error.message)
+                elif message.HasField("packet"):
+                    try:
+                        self.handle_packet(message.packet)
+                    except Exception:
+                        log.exception("[%s] could not handle a packet", self.switch_id)
         except grpc.RpcError as e:
-            # Handle the case where another controller is already connected
-            if "already used" in str(e):
-                print(
-                    f"[{self.switch_id}] Error: Election ID already in use by another controller")
-                print(
-                    "Try: 1) Wait and retry  2) Restart the switch  3) Kill competing processes")
-                raise
-            else:
-                raise
+            if e.code() != grpc.StatusCode.CANCELLED:
+                log.error("[%s] connection lost: %s", self.switch_id, e.details())
 
-        # Install the P4 program on the switch
-        # This loads the compiled P4 program and P4Info metadata onto the switch
-        try:
-            self.switch.SetForwardingPipelineConfig(
-                p4info=self.p4info_helper.p4info, bmv2_json_file_path=bmv2_file_path
-            )
-            print(
-                f"[{self.switch_id}] Installed P4 Program using SetForwardingPipelineConfig")
-        except Exception as e:
-            print(f"[{self.switch_id}] Forwarding Pipeline added.")
-            print(e)
-
-    def run(self):
-        """
-        Main packet processing loop - continuously listens for packets from the switch.
-
-        This method runs indefinitely, receiving PacketIn messages from the switch
-        via the P4Runtime stream channel and processing them. Can be overridden
-        by subclasses to implement custom packet handling logic.
-        """
-        print(f"[{self.switch_id}] Starting packet processing loop...")
-        while True:
-            try:
-                print(f"[{self.switch_id}] Listening for packets...")
-                # Block and wait for a PacketIn message from the switch
-                msg = self.switch.PacketIn()
-                print(f"[{self.switch_id}] Got stream message")
-
-                # No message received - sleep briefly and continue waiting
-                if msg is None:
-                    time.sleep(0.1)
-                    continue
-
-                # If the stream contains an error, print detailed error information
-                # This helps diagnose issues with PacketOut, digest acknowledgments, etc.
-                try:
-                    if msg.HasField("error"):
-                        err = msg.error
-                        print(
-                            f"[{self.switch_id}] StreamError received: canonical_code={err.canonical_code} code={err.code} space='{err.space}' message='{err.message}'")
-                        # Print any specific error details present
-                        try:
-                            if err.HasField('packet_out'):
-                                print(
-                                    f"[{self.switch_id}] PacketOutError: {err.packet_out}")
-                            elif err.HasField('digest_list_ack'):
-                                print(
-                                    f"[{self.switch_id}] DigestListAckError: {err.digest_list_ack}")
-                            elif err.HasField('other'):
-                                print(
-                                    f"[{self.switch_id}] StreamOtherError: {err.other}")
-                        except Exception:
-                            # Safe fallback if detail fields are not present or accessible
-                            pass
-                        continue
-                except Exception:
-                    # If HasField isn't available for some message types, fall back
-                    pass
-
-                # Normal packet-in handling - process packets sent to controller
-                try:
-                    if msg.HasField("packet"):
-                        self.handle_packet(msg)
-                    else:
-                        print(
-                            f"[{self.switch_id}] Unhandled stream message: {msg}")
-                except Exception:
-                    # If message doesn't support HasField or structure differs, try to handle directly
-                    self.handle_packet(msg)
-
-            except grpc.RpcError as e:
-                printGrpcError(e)
-                break
-            except Exception as e:
-                print(f"[{self.switch_id}] Exception in run loop: {e}")
-                break
-
-    def handle_packet(self, packetin):
-        """
-        Handle incoming packet from the switch.
-
-        Args:
-            packetin: P4Runtime PacketIn message containing packet data and metadata
-
-        This method can be overridden by subclasses to implement custom packet
-        processing logic. By default, it simply logs the packet details.
-        """
-        print(f"[{self.switch_id}] PACKET IN received: {str(packetin)}")
-        # Extract the raw packet payload
-        data = packetin.packet.payload
-        # Parse the Ethernet frame using Scapy
-        a = Ether(bytes(data))
-        print(f"[{self.switch_id}] Received packet: {a.summary()}")
+    def handle_packet(self, packet) -> None:
+        log.info("[%s] packet in: %s", self.switch_id, Ether(packet.payload).summary())
 
 
 class NATController(SwitchController):
-    """
-    Controller for NAT (Network Address Translation) switch (s2).
+    """Static one-to-one NAT between the web servers and their external addresses (s2)."""
 
-    Manages static 1-to-1 NAT, translating IP addresses between
-    the web subnet (10.0.0.0/16) and the external subnet (10.20.0.0/16).
-    """
+    def configure(self) -> None:
+        for m in self.config["nat_mappings"]:
+            internal, external = m["internal"], m["external"]
+            self.switch.WriteTableEntry(self.entry(
+                "t_nat_src", {"hdr.ipv4.srcAddr": internal}, "nat_rewrite_src", {"new_src": external}))
+            self.switch.WriteTableEntry(self.entry(
+                "t_nat_dst", {"hdr.ipv4.dstAddr": external}, "nat_rewrite_dst", {"new_dst": internal}))
+            log.info("[%s] %s <-> %s", self.switch_id, internal, external)
 
-    def configure(self):
-        """
-        Install NAT-specific configuration and table entries.
 
-        Loads NAT translation rules from the configuration file and installs
-        them into the switch's forwarding tables.
-        """
-        print(f"[{self.switch_id}] Installing NAT configuration...")
-        print(self.config)
+@dataclass
+class Flow:
+    """One translated conversation. ICMP uses its echo identifier as the port."""
 
-        # Static 1-to-1 NAT mappings (internal host <-> external address).
-        nat_mappings = [
-            {"internal": "10.0.0.2", "external": "10.20.0.2"},
-            {"internal": "10.0.0.3", "external": "10.20.0.3"},
-        ]
-
-        for m in nat_mappings:
-            internal_ip = m["internal"]
-            external_ip = m["external"]
-            print(
-                f"[{self.switch_id}] Adding Rule: "
-                f"{internal_ip} <-> {external_ip}"
-            )
-
-            # Rewrite src from internal to external (outgoing)
-            self.switch.WriteTableEntry(
-                self.p4info_helper.buildTableEntry(
-                    table_name="MyIngress.t_nat_src",
-                    match_fields={
-                        "hdr.ipv4.srcAddr": internal_ip
-                    },
-                    action_name="MyIngress.nat_rewrite_src",
-                    action_params={"new_src": external_ip}
-                )
-            )
-
-            # Rewrite dst from external to internal (incoming)
-            self.switch.WriteTableEntry(
-                self.p4info_helper.buildTableEntry(
-                    table_name="MyIngress.t_nat_dst",
-                    match_fields={
-                        "hdr.ipv4.dstAddr": external_ip
-                    },
-                    action_name="MyIngress.nat_rewrite_dst",
-                    action_params={"new_dst": internal_ip}
-                )
-            )
-
-        # Verify tables are populated
-        entries = self.read_table("MyIngress.t_nat_dst")
-        if entries:
-            print(f"[{self.switch_id}] Table populated!")
-        else:
-            print(f"[{self.switch_id}] ERROR! Table still empty!")
-        return super().configure()
+    proto: int
+    internal_ip: str
+    internal_port: int
+    public_port: int
+    remote_ip: str
+    remote_port: int
+    forwarded: bool = False  # opened from outside through a port-forwarding rule
+    packets: int = 0
+    last_seen: float = field(default_factory=time.monotonic)
 
 
 class PATController(SwitchController):
-    """
-    Controller for PAT (Port Address Translation) switch.
+    """Many-to-one NAT for the home network (s1).
 
-    This controller manages a switch performing port-based NAT (PAT),
-    translating both IP addresses and port numbers for outbound connections.
+    The first packet of a flow comes here. Once its two table entries are in, the switch
+    translates everything after it alone.
     """
 
-    # Public IP of the WAN-facing interface (wan1 subnet)
-    PUBLIC_IP = "192.168.10.2"
-    INTERNAL_PORT = 1
-    EXTERNAL_PORT = 2
+    HOME_PORT = 1
+    INTERNET_PORT = 2
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # In-memory list of configured port-forwarding rules.
-        self.port_forwarding_rules: List[Dict] = []
+        self.public_ip: str = self.config["public_ip"]
+        self.home = ipaddress.ip_network(self.config["home_network"])
+        self.idle = {p: float(self.config["idle_timeout_seconds"][n]) for p, n in PROTOCOLS.items()}
+        self.pool = PortPool()
+        self.flows: dict[tuple, Flow] = {}
+        self.forwards: dict[int, tuple[str, int]] = {}  # external port -> internal host and port
+        self.lock = RLock()  # the packet, expiry and API threads all change the state above
 
-    # -----------------------------------------------------------
-    # API helper methods
+    def configure(self) -> None:
+        Thread(target=self._expire_loop, daemon=True).start()
 
-    # Return active PAT translations from t_pat_out table. (reads directly from the P4 switch)
-    def get_nat_translations(self) -> List[Dict]:
-        translations = []
-        try:
-            entries = self.read_table("MyIngress.t_pat_out")
-            for e in entries:
-                if 'matches' in e:
-                    translations.append(e['matches'])
-        except Exception as e:
-            print(f"Error reading tables: {e}")
-        return translations
+    # ------------------------------------------------ packets from the switch
 
-    # Read port forwarding rules from P4 tables, extract relevant match fields and action parameters
-    def get_port_forward_rules_from_table(self) -> List[Dict]:
-        rules = []
-        try:
-            entries = self.read_table("MyIngress.t_pat_in")
-            for e in entries:
-                if ('action' in e and e['action']
-                        and e['action'].get('name')
-                        == 'MyIngress.pat_rewrite_dst_port'):
-                    matches = e.get('matches', {})
-                    params = e['action'].get('params', {})
+    def handle_packet(self, packet) -> None:
+        in_port = int.from_bytes(next(m.value for m in packet.metadata if m.metadata_id == 1), "big")
+        pkt = Ether(packet.payload)
+        if IP not in pkt:
+            return
+        proto, src, dst = pkt[IP].proto, pkt[IP].src, pkt[IP].dst
+        if TCP in pkt or UDP in pkt:
+            layer = pkt[TCP] if TCP in pkt else pkt[UDP]
+            sport, dport = layer.sport, layer.dport
+        elif ICMP in pkt and pkt[ICMP].type in (0, 8):
+            sport, dport = pkt[ICMP].id, 0
+            if in_port == self.INTERNET_PORT:
+                sport, dport = dport, sport
+        else:
+            return
 
-                    # Extracts external port from the dst port match
-                    tcp_dst = matches.get('hdr.tcp.dstPort', 0)
-                    if isinstance(tcp_dst, (list, tuple)):
-                        external_port = tcp_dst[0]
-                    else:
-                        external_port = tcp_dst
+        with self.lock:
+            if in_port == self.HOME_PORT:
+                known = self._open_outbound(proto, src, sport, dst, dport)
+            else:
+                known = dst == self.public_ip and self._open_forwarded(proto, src, sport, dport)
+        if known:
+            # Send the packet back through the tables, so it's translated without a retransmission.
+            self._packet_out(bytes(packet.payload), in_port, translate=True)
+        elif TCP in pkt and in_port == self.INTERNET_PORT:
+            self._refuse(pkt)
 
-                    rules.append({
-                        "internal_ip": params.get(
-                            'new_dst', 'unknown'),
-                        "internal_port": int(
-                            params.get('new_port', 0)),
-                        "external_port": int(external_port)
-                        if external_port else 0
-                    })
-        except Exception as e:
-            print(
-                f"Error reading port forwarding rules: {e}")
-            import traceback
-            traceback.print_exc()
-        return rules
-
-    # Registers a new port forwarding rule (stored in memory and will be applied reactively when a matching incoming packet arrives)
-    def add_port_forwarding_rule(
-        self, internal_ip: str, internal_port: int,
-        external_port: int
-    ) -> bool:
-        try:
-            print(
-                f"[{self.switch_id}] Adding Port Forward: "
-                f"Public:{external_port} -> "
-                f"{internal_ip}:{internal_port}"
-            )
-            self.port_forwarding_rules.append({
-                "internal_ip": internal_ip,
-                "internal_port": int(internal_port),
-                "external_port": int(external_port)
-            })
-            return True
-        except Exception as e:
-            print(f"Error adding forwarding rule: {e}")
+    def _open_outbound(self, proto, ip, port, remote_ip, remote_port) -> bool:
+        if (proto, ip, port, remote_ip, remote_port) in self.flows:
+            return True  # a second packet arrived before the entries were in
+        if ipaddress.ip_address(ip) not in self.home and ip != self.public_ip:
+            log.warning("[%s] dropped a packet with the spoofed source %s", self.switch_id, ip)
             return False
-
-    # -----------------------------------------------------------
-    # TCP RST generation
-
-    # Sends a TCP RST back to the external host.
-    # This function is called when an incoming TCP connection has no matching port-forwarding rule or established communication.
-    def send_tcp_rst(self, pkt):
         try:
-            if IP not in pkt or TCP not in pkt:
-                return
-
-            ip_layer = pkt[IP]
-            tcp_layer = pkt[TCP]
-
-            # Builds RST with swapped src/dst
-            rst_pkt = (
-                Ether(
-                    src=str(pkt[Ether].dst),
-                    dst=str(pkt[Ether].src)
-                )
-                / IP(
-                    src=str(ip_layer.dst),
-                    dst=str(ip_layer.src)
-                )
-                / TCP(
-                    sport=int(tcp_layer.dport),
-                    dport=int(tcp_layer.sport),
-                    flags="RA",
-                    seq=0,
-                    ack=int(tcp_layer.seq) + 1
-                )
-            )
-
-            packet_out = self.p4info_helper.buildPacketOut(
-                payload=bytes(rst_pkt), metadata={}
-            )
-            self.switch.PacketOut(packet_out)
-            print(
-                f"[{self.switch_id}] Sent TCP RST to "
-                f"{ip_layer.src}"
-            )
-        except Exception as e:
-            print(f"Error sending RST: {e}")
-            import traceback
-            traceback.print_exc()
-
-    # -----------------------------------------------------------
-    # Reactive packet handling
-
-    # Outgoing traffic: install per-flow rules in t_pat_out and t_pat_in to translate src IP to public IP and reverse for return traffic
-    # Incoming traffic: check port forwarding rules, if match install the rules, otherwise send TCP RST.
-    def handle_packet(self, packetin):
-        """
-        Reactively handle a packet punted to the controller.
-
-        Outbound packets (from the private 192.168.0.0/24 network) get a pair of
-        per-flow translation rules installed in t_pat_out and t_pat_in. Inbound
-        packets are matched against the configured port-forwarding rules; if none
-        match, the connection is refused with a TCP RST.
-
-        Args:
-            packetin: P4Runtime PacketIn message containing the packet and metadata
-        """
+            public_port = self.pool.acquire(proto, ip, port)
+        except NoFreePort as e:
+            log.error("[%s] %s:%d refused, %s", self.switch_id, ip, port, e)
+            return False
         try:
-            data = packetin.packet.payload
-            pkt = Ether(data)
+            self._install(Flow(proto, ip, port, public_port, remote_ip, remote_port))
+        except grpc.RpcError:
+            self.pool.release(proto, public_port)
+            raise
+        return True
 
-            if IP not in pkt:
-                return
+    def _open_forwarded(self, proto, remote_ip, remote_port, external_port) -> bool:
+        if proto == 1 or external_port not in self.forwards:
+            return False
+        ip, port = self.forwards[external_port]
+        if (proto, ip, port, remote_ip, remote_port) not in self.flows:
+            self._install(Flow(proto, ip, port, external_port, remote_ip, remote_port, forwarded=True))
+        return True
 
-            ip_layer = pkt[IP]
-            src_ip = str(ip_layer.src)
-            dst_ip = str(ip_layer.dst)
-            protocol = int(ip_layer.proto)
+    # ------------------------------------------------ table entries
 
-            src_port = 0
-            dst_port = 0
-            if TCP in pkt:
-                src_port = int(pkt[TCP].sport)
-                dst_port = int(pkt[TCP].dport)
-            elif UDP in pkt:
-                src_port = int(pkt[UDP].sport)
-                dst_port = int(pkt[UDP].dport)
+    def _matches(self, f: Flow) -> tuple[dict, dict]:
+        def match(src, dst, sport, dport):
+            return {"hdr.ipv4.srcAddr": src, "hdr.ipv4.dstAddr": dst, "hdr.ipv4.protocol": f.proto,
+                    "meta.srcPort": sport, "meta.dstPort": dport}
 
-            if ip_layer.src.startswith("192.168.0."):
-                print(
-                    f"[{self.switch_id}] Outbound: "
-                    f"{src_ip}:{src_port} -> "
-                    f"{dst_ip}:{dst_port}"
-                )
+        return (match(f.internal_ip, f.remote_ip, f.internal_port, f.remote_port),
+                match(f.remote_ip, self.public_ip, f.remote_port, f.public_port))
 
-                # Install outbound rule in t_pat_out:
-                # rewrite src IP to public IP
-                try:
-                    out_match = {
-                        "hdr.ipv4.srcAddr": src_ip,
-                        "hdr.ipv4.dstAddr": dst_ip,
-                        "hdr.ipv4.protocol": protocol,
-                    }
-                    # Only add port fields for TCP/UDP
-                    # rejects ternary fields with zero mask
-                    if protocol == 6:
-                        out_match["hdr.tcp.srcPort"] = (
-                            src_port, 65535)
-                        out_match["hdr.tcp.dstPort"] = (
-                            dst_port, 65535)
-                    elif protocol == 17:
-                        out_match["hdr.udp.srcPort"] = (
-                            src_port, 65535)
-                        out_match["hdr.udp.dstPort"] = (
-                            dst_port, 65535)
+    def _install(self, f: Flow) -> None:
+        outbound, inbound = self._matches(f)
+        self.switch.WriteTableEntry(self.entry(
+            "t_pat_in", inbound, "pat_rewrite_dst", {"new_dst": f.internal_ip, "new_port": f.internal_port}))
+        try:
+            self.switch.WriteTableEntry(self.entry(
+                "t_pat_out", outbound, "pat_rewrite_src", {"new_src": self.public_ip, "new_port": f.public_port}))
+        except grpc.RpcError:
+            self.switch.DeleteTableEntry(self.entry("t_pat_in", inbound))
+            raise
+        self.flows[f.proto, f.internal_ip, f.internal_port, f.remote_ip, f.remote_port] = f
+        log.info("[%s] %s %s:%d -> %s:%d as %s:%d", self.switch_id, PROTOCOLS[f.proto], f.internal_ip,
+                 f.internal_port, f.remote_ip, f.remote_port, self.public_ip, f.public_port)
 
-                    self.switch.WriteTableEntry(
-                        self.p4info_helper.buildTableEntry(
-                            table_name="MyIngress.t_pat_out",
-                            match_fields=out_match,
-                            action_name=(
-                                "MyIngress.pat_rewrite_src"),
-                            action_params={
-                                "new_src": self.PUBLIC_IP},
-                            priority=100
-                        )
-                    )
-                except Exception:
-                    pass
+    def _remove(self, key: tuple) -> None:
+        f = self.flows.pop(key)
+        outbound, inbound = self._matches(f)
+        self.switch.DeleteTableEntry(self.entry("t_pat_out", outbound))
+        self.switch.DeleteTableEntry(self.entry("t_pat_in", inbound))
+        if not f.forwarded:
+            self.pool.release(f.proto, f.public_port)
 
-                # Install inbound rule in t_pat_in:
-                # rewrite dst IP back to the home host
-                try:
-                    in_match = {
-                        "hdr.ipv4.srcAddr": dst_ip,
-                        "hdr.ipv4.dstAddr": str(
-                            self.PUBLIC_IP),
-                        "hdr.ipv4.protocol": protocol,
-                    }
-                    if protocol == 6:
-                        in_match["hdr.tcp.srcPort"] = (
-                            dst_port, 65535)
-                        in_match["hdr.tcp.dstPort"] = (
-                            src_port, 65535)
-                    elif protocol == 17:
-                        in_match["hdr.udp.srcPort"] = (
-                            dst_port, 65535)
-                        in_match["hdr.udp.dstPort"] = (
-                            src_port, 65535)
+    # ------------------------------------------------ expiry
 
-                    self.switch.WriteTableEntry(
-                        self.p4info_helper.buildTableEntry(
-                            table_name="MyIngress.t_pat_in",
-                            match_fields=in_match,
-                            action_name=(
-                                "MyIngress.pat_rewrite_dst"),
-                            action_params={
-                                "new_dst": src_ip},
-                            priority=200
-                        )
-                    )
-                except Exception:
-                    pass
+    def _expire_loop(self) -> None:
+        every = max(1.0, min(self.idle.values()) / 3)
+        while True:
+            time.sleep(every)
+            try:
+                self.expire()
+            except grpc.RpcError as e:
+                log.error("[%s] could not read the counters: %s", self.switch_id, e.details())
+                if e.code() in (grpc.StatusCode.CANCELLED, grpc.StatusCode.UNAVAILABLE):
+                    return
 
-            else:
-                # No outbound match: check the configured port-forwarding rules.
-                forwarding_rule = None
-                for rule in self.port_forwarding_rules:
-                    if (rule["external_port"] == dst_port
-                            and dst_ip == self.PUBLIC_IP):
-                        forwarding_rule = rule
-                        break
+    def expire(self) -> None:
+        """Remove flows whose packet counters haven't moved for their protocol's timeout."""
+        with self.lock:
+            self.refresh()
+            now = time.monotonic()
+            for key, f in list(self.flows.items()):
+                if now - f.last_seen > self.idle[f.proto]:
+                    self._remove(key)
+                    log.info("[%s] expired %s %s:%d", self.switch_id, PROTOCOLS[f.proto],
+                             f.internal_ip, f.internal_port)
 
-                if forwarding_rule:
-                    int_ip = str(
-                        forwarding_rule['internal_ip'])
-                    int_port = int(
-                        forwarding_rule['internal_port'])
-                    ext_port = int(
-                        forwarding_rule['external_port'])
+    def refresh(self) -> None:
+        """Update every flow's packet count from the switch's own counters."""
+        counts: dict[tuple, int] = {}
+        for e in self.read_table("t_pat_out"):
+            m = e["match"]
+            counts[m["hdr.ipv4.protocol"], m["hdr.ipv4.srcAddr"], m["meta.srcPort"],
+                   m["hdr.ipv4.dstAddr"], m["meta.dstPort"]] = e["packets"]
+        for e in self.read_table("t_pat_in"):
+            m, p = e["match"], e["params"]
+            key = (m["hdr.ipv4.protocol"], p["new_dst"], p["new_port"], m["hdr.ipv4.srcAddr"], m["meta.srcPort"])
+            counts[key] = counts.get(key, 0) + e["packets"]
+        for key, f in self.flows.items():
+            if counts.get(key, 0) != f.packets:
+                f.packets, f.last_seen = counts.get(key, 0), time.monotonic()
 
-                    print(
-                        f"[{self.switch_id}] Port Forward "
-                        f"Hit! Installing flow for "
-                        f"{src_ip} -> {int_ip}"
-                    )
+    # ------------------------------------------------ packets to the switch
 
-                    # Rule 1 (inbound): rewrite dst IP+port to internal host:port
-                    try:
-                        pf_in = {
-                            "hdr.ipv4.srcAddr": src_ip,
-                            "hdr.ipv4.dstAddr": str(
-                                self.PUBLIC_IP),
-                            "hdr.ipv4.protocol": protocol,
-                        }
-                        if protocol == 6:
-                            pf_in["hdr.tcp.srcPort"] = (
-                                src_port, 65535)
-                            pf_in["hdr.tcp.dstPort"] = (
-                                dst_port, 65535)
-                        elif protocol == 17:
-                            pf_in["hdr.udp.srcPort"] = (
-                                src_port, 65535)
-                            pf_in["hdr.udp.dstPort"] = (
-                                dst_port, 65535)
+    def _packet_out(self, payload: bytes, port: int, translate: bool) -> None:
+        metadata = {1: encodeNum(port, 9), 2: encodeNum(int(translate), 1), 3: encodeNum(0, 6)}
+        self.switch.PacketOut(self.p4info_helper.buildPacketOut(payload, metadata))
 
-                        self.switch.WriteTableEntry(
-                            self.p4info_helper.buildTableEntry(
-                                table_name=(
-                                    "MyIngress.t_pat_in"),
-                                action_name=(
-                                    "MyIngress"
-                                    ".pat_rewrite_dst_port"),
-                                match_fields=pf_in,
-                                action_params={
-                                    "new_dst": int_ip,
-                                    "new_port": int_port
-                                },
-                                priority=200
-                            )
-                        )
-                    except Exception as e:
-                        print(
-                            f"[{self.switch_id}] "
-                            f"PF Install Error: {e}"
-                        )
+    def _refuse(self, pkt) -> None:
+        """Answer an unwanted TCP connection with a reset, the way a closed port would (RFC 9293, 3.10.7.1)."""
+        tcp = pkt[TCP]
+        if tcp.flags.R:
+            return  # never answer a reset with a reset
+        if tcp.flags.A:
+            reset = TCP(sport=tcp.dport, dport=tcp.sport, flags="R", seq=tcp.ack)
+        else:
+            length = pkt[IP].len - pkt[IP].ihl * 4 - tcp.dataofs * 4
+            ack = (tcp.seq + length + int(tcp.flags.S) + int(tcp.flags.F)) % 2**32
+            reset = TCP(sport=tcp.dport, dport=tcp.sport, flags="RA", seq=0, ack=ack)
+        frame = Ether(src=pkt[Ether].dst, dst=pkt[Ether].src) / IP(src=pkt[IP].dst, dst=pkt[IP].src) / reset
+        self._packet_out(bytes(frame), self.INTERNET_PORT, translate=False)
+        log.info("[%s] refused %s:%d -> port %d", self.switch_id, pkt[IP].src, tcp.sport, tcp.dport)
 
-                    # Rule 2 (outbound): rewrite src IP+port back to public IP + external port
-                    try:
-                        pf_out = {
-                            "hdr.ipv4.srcAddr": int_ip,
-                            "hdr.ipv4.dstAddr": src_ip,
-                            "hdr.ipv4.protocol": protocol,
-                        }
-                        if protocol == 6:
-                            pf_out["hdr.tcp.srcPort"] = (
-                                int_port, 65535)
-                            pf_out["hdr.tcp.dstPort"] = (
-                                src_port, 65535)
-                        elif protocol == 17:
-                            pf_out["hdr.udp.srcPort"] = (
-                                int_port, 65535)
-                            pf_out["hdr.udp.dstPort"] = (
-                                src_port, 65535)
+    # ------------------------------------------------ used by the API
 
-                        self.switch.WriteTableEntry(
-                            self.p4info_helper.buildTableEntry(
-                                table_name=(
-                                    "MyIngress.t_pat_out"),
-                                action_name=(
-                                    "MyIngress"
-                                    ".pat_rewrite_src_port"),
-                                match_fields=pf_out,
-                                action_params={
-                                    "new_src": self.PUBLIC_IP,
-                                    "new_port": ext_port
-                                },
-                                priority=100
-                            )
-                        )
-                    except Exception:
-                        pass
+    def translations(self) -> list[dict]:
+        with self.lock:
+            self.refresh()
+            now = time.monotonic()
+            return [{
+                "protocol": PROTOCOLS[f.proto],
+                "internal": f"{f.internal_ip}:{f.internal_port}",
+                "public": f"{self.public_ip}:{f.public_port}",
+                "remote": f"{f.remote_ip}:{f.remote_port}",
+                "forwarded": f.forwarded,
+                "packets": f.packets,
+                "idle_seconds": round(now - f.last_seen, 1),
+            } for f in self.flows.values()]
 
-                    print(
-                        f"[{self.switch_id}] PF Rules "
-                        f"Installed. Waiting for Retry."
-                    )
+    def add_forward(self, internal_ip: str, internal_port: int, external_port: int) -> None:
+        """Raises ValueError if the rule makes no sense or the port is taken."""
+        if ipaddress.ip_address(internal_ip) not in self.home:
+            raise ValueError(f"internal_ip must be in {self.home}")
+        with self.lock:
+            if external_port in self.forwards or self.pool.in_use(external_port):
+                raise ValueError(f"port {external_port} is already in use")
+            self.forwards[external_port] = (internal_ip, internal_port)
+            self.pool.reserved.add(external_port)
 
-                # If no rule matched, send TCP RST
-                elif TCP in pkt:
-                    print(
-                        f"[{self.switch_id}] Connection "
-                        f"refused: {src_ip}:{src_port} -> "
-                        f"{dst_ip}:{dst_port}"
-                        f" - sending TCP RST"
-                    )
-                    self.send_tcp_rst(pkt)
-
-        except Exception as e:
-            print(f"[{self.switch_id}] Packet Error: {e}")
-            import traceback
-            traceback.print_exc()
+    def remove_forward(self, external_port: int) -> bool:
+        """Delete a rule and close the connections that came in through it."""
+        with self.lock:
+            if self.forwards.pop(external_port, None) is None:
+                return False
+            self.pool.reserved.discard(external_port)
+            for key in [k for k, f in self.flows.items() if f.forwarded and f.public_port == external_port]:
+                self._remove(key)
+            return True
 
 
-def main(switches_config: List[Dict[str, Any]] | None = None):
-    """
-    Main controller function that supports multiple switches.
+# ---------------------------------------------------------------- REST API
 
-    Args:
-        switches_config: List of switch configurations, each containing:
-            - switch_id: Identifier for the switch (e.g., 's1', 's2')
-            - address: gRPC address (e.g., '127.0.0.1:50001')
-            - device_id: Device ID for the switch
-            - config_file: Path to runtime config JSON file
-            - controller_type: which controller to use for the switch ('nat' or 'pat')
-    """
-    global controllers, threads
+def create_app(controllers: dict[str, SwitchController]) -> Flask:
+    app = Flask(__name__)
 
-    # Default to single switch if no config provided (backward compatibility)
-    if switches_config is None or len(switches_config) == 0:
-        print("No switch configuration provided, exiting.")
-        sys.exit(1)
+    def pat() -> PATController:
+        return next(c for c in controllers.values() if isinstance(c, PATController))
 
-    # Start HTTP server in a separate thread
-    http_thread = Thread(target=run_http_server, args=(8080,), daemon=True)
-    http_thread.start()
-    print("HTTP server started on http://0.0.0.0:8080")
+    @app.errorhandler(StopIteration)
+    def no_pat_switch(_):
+        return jsonify(error="the PAT switch is not connected"), 503
 
+    @app.errorhandler(grpc.RpcError)
+    def switch_error(_):
+        return jsonify(error="the switch did not answer"), 502
+
+    @app.get("/api/status")
+    def status():
+        return jsonify(status="running", switches_connected=len(controllers))
+
+    @app.get("/api/switches")
+    def switches():
+        return jsonify([{"switch_id": c.switch_id, "address": c.address, "device_id": c.device_id}
+                        for c in controllers.values()])
+
+    @app.get("/api/nat")
+    def translations():
+        return jsonify(pat().translations())
+
+    @app.get("/api/port-forwards")
+    def list_forwards():
+        return jsonify([{"external_port": e, "internal_ip": ip, "internal_port": p}
+                        for e, (ip, p) in sorted(pat().forwards.items())])
+
+    @app.post("/api/port-forwards")
+    def add_forward():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="send a JSON object"), 400
+        ip, internal, external = (body.get(k) for k in ("internal_ip", "internal_port", "external_port"))
+        if not isinstance(ip, str) or not all(type(p) is int and 0 < p < 65536 for p in (internal, external)):
+            return jsonify(error="internal_ip must be a string, and both ports whole numbers from 1 to 65535"), 400
+        try:
+            pat().add_forward(ip, internal, external)
+        except ValueError as e:
+            return jsonify(error=str(e)), 409 if "in use" in str(e) else 400
+        return jsonify(external_port=external, internal_ip=ip, internal_port=internal), 201
+
+    @app.delete("/api/port-forwards/<int:external_port>")
+    def remove_forward(external_port: int):
+        if pat().remove_forward(external_port):
+            return "", 204
+        return jsonify(error="no such rule"), 404
+
+    return app
+
+
+# ---------------------------------------------------------------- start-up
+
+TYPES = {"nat": NATController, "pat": PATController}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="controller.json", help="which switches to control")
+    # Anyone who can reach the API can open ports into the home network, so it's local by default.
+    parser.add_argument("--api-host", default=os.environ.get("API_HOST", "127.0.0.1"))
+    parser.add_argument("--api-port", type=int, default=8080)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+    controllers: dict[str, SwitchController] = {}
+    Thread(target=create_app(controllers).run, daemon=True,
+           kwargs={"host": args.api_host, "port": args.api_port}).start()
+    host = os.environ.get("SWITCH_HOST")  # set when the controller runs in its own container
+    threads = []
     try:
-        # Create and setup controllers for each switch in the configuration
-        # Each switch gets its own controller instance and packet processing thread
-        for switch_cfg in switches_config:
-            switch_id = switch_cfg['switch_id']
-            config_file_path = switch_cfg['config_file']
-            bmv2_file_path = switch_cfg['p4file']
-
-            if not os.path.exists(config_file_path):
-                print(
-                    f"Runtime config file {config_file_path} not found for {switch_id}!")
-                continue
-
-            # Load runtime configuration (e.g., table entries, translation rules)
-            config = json.load(open(config_file_path))
-
-            # Validate that required P4 files exist before proceeding
-            if not os.path.exists(switch_cfg['p4info']):
-                print(
-                    f"P4Info file {switch_cfg['p4info']} not found for {switch_id}!")
-                continue
-
-            if not os.path.exists(switch_cfg['p4file']):
-                print(
-                    f"BMv2 JSON file {switch_cfg['p4file']} not found for {switch_id}!")
-                continue
-
-            # Create controller instance using the appropriate class based on switch type
-            # This allows different switches to have specialized packet handling logic
-            if switch_cfg.get('controller_type', "") == 'pat':
-                controller_class = PATController
-            elif switch_cfg.get('controller_type', "") == 'nat':
-                controller_class = NATController
-            else:
-                controller_class = SwitchController
-
-            # Instantiate the controller with all necessary configuration
-            controller = controller_class(
-                switch_id=switch_id,
-                address=switch_cfg['address'],
-                device_id=switch_cfg['device_id'],
-                p4info_helper=helper.P4InfoHelper(switch_cfg['p4info']),
-                config=config
-            )
-
-            # Establish connection, load P4 program, and apply initial configuration
+        for cfg in json.loads(Path(args.config).read_text()):
+            address = f"{host}:{cfg['address'].rpartition(':')[2]}" if host else cfg["address"]
+            controller = TYPES[cfg["controller_type"]](
+                cfg["switch_id"], address, cfg["device_id"], helper.P4InfoHelper(cfg["p4info"]),
+                json.loads(Path(cfg["config_file"]).read_text()))
             controller.connect()
-            controller.setup(bmv2_file_path)
-            controller.configure()
-
-            # Store controller in global registry for API access
-            controllers[switch_id] = controller
-
-            # Create a daemon thread for this switch's packet processing loop
-            # Daemon threads will automatically terminate when the main program exits
-            thread = Thread(target=controller.run, daemon=True)
-            thread.start()
-            threads.append(thread)
-            print(f"[{switch_id}] Controller thread started")
-
-        # Wait for all threads (they run indefinitely until interrupted)
-        # This keeps the main thread alive while controllers process packets
-        for thread in threads:
-            thread.join()
-
+            controller.setup(cfg["p4file"])
+            controllers[cfg["switch_id"]] = controller
+            threads.append(Thread(target=controller.run, daemon=True))
+            threads[-1].start()
+        log.info("Ready. API on http://%s:%d", args.api_host, args.api_port)
+        for t in threads:
+            t.join()
     except KeyboardInterrupt:
-        print(" Shutting down.")
-    except grpc.RpcError as e:
-        printGrpcError(e)
+        pass
     finally:
-        # Ensure all switch connections are properly closed on exit
         ShutdownAllSwitchConnections()
 
 
 if __name__ == "__main__":
-    # Parse command-line arguments
-    parser = argparse.ArgumentParser(description="P4Runtime NAT/PAT controller")
-    parser.add_argument(
-        "--config",
-        help="Path to controller configuration JSON file (default: controller.json)",
-        type=str,
-        action="store",
-        required=False,
-        default="controller.json",
-    )
-
-    args = parser.parse_args()
-
-    # Load switch configuration from JSON file
-    # This file defines which switches to connect to and their parameters
-    switches_config = json.load(open(args.config))
-
-    # Start the main controller with the loaded configuration
-    main(switches_config=switches_config)
+    main()

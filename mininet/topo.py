@@ -1,46 +1,48 @@
 #!/usr/bin/python3
+import os
+import sys
 
-from mininet.topo import Topo
-from mininet.net import Mininet
 from mininet.cli import CLI
 from mininet.link import TCLink
 from mininet.log import setLogLevel
+from mininet.net import Mininet
 from mininet.nodelib import LinuxBridge
-from mininet.node import Node
-from stratum import StratumBmv2Switch, NoIpv6OffloadHost
+from stratum import NoIpv6OffloadHost, StratumBmv2Switch
+
+from mininet.topo import Topo
+
 
 class LinuxRouter(NoIpv6OffloadHost):
     def config(self, **params):
-        r = super(LinuxRouter, self).config(**params)
+        r = super().config(**params)
         if 'routes' in params:
             for (ip, gateway) in params['routes']:
-                self.cmd('ip route add {} {}'.format(ip, gateway))
+                self.cmd(f'ip route add {ip} {gateway}')
         self.cmd('sysctl net.ipv4.ip_forward=1')
         return r
 
     def terminate(self):
         self.cmd('sysctl net.ipv4.ip_forward=0')
-        super(LinuxRouter, self).terminate()
+        super().terminate()
 
 
 class Server(NoIpv6OffloadHost):
     def config(self, **params):
-        r = super(Server, self).config(**params)
-        self.cmd('python3 /mininet/flask_ip.py &')
-        # self.cmd(f'iperf -s -i 1 > /tmp/{self.name}-iperf.log &')
+        r = super().config(**params)
+        self.cmd(f'python3 /mininet/whoami.py {self.name} &')
         self.cmd(f'iperf3 -s -i 1 > /tmp/{self.name}-iperf3.log &')
         return r
 
     def terminate(self):
-        self.cmd('pkill -f flask_ip.py')
+        self.cmd('pkill -f whoami.py')
         self.cmd('pkill -f iperf3')
-        super(Server, self).terminate()
+        super().terminate()
 
 class LabTopology(Topo):
-    """Network topology with multiple hosts connected to a single switch."""
+    """A home network behind the PAT switch, and a web network behind the NAT switch."""
 
     def build(self):
-        # Create a single switch
+        # The two P4 switches, and plain Linux bridges for the local networks
         pat = self.addSwitch("s1", cls=StratumBmv2Switch, loglevel="info")
         nat = self.addSwitch("s2", cls=StratumBmv2Switch, loglevel="info")
         s3 = self.addSwitch("s3")
@@ -116,7 +118,7 @@ topos = {
 
 
 def run():
-    """Spin up the network, run a quick test, then drop into CLI."""
+    """Start the network, then open the CLI, or run the end-to-end checks with --test."""
     net = Mininet(topo=LabTopology(), link=TCLink, 
                   autoSetMacs=True,
                   autoStaticArp=True,
@@ -124,13 +126,18 @@ def run():
                   switch=LinuxBridge, controller=None)
     net.start()
 
-    # Interactive CLI for exploration
-    CLI(net)
-
-    # Clean up
-    net.stop()
+    try:
+        if "--test" in sys.argv:
+            from check import run_checks
+            passed = run_checks(net)
+            # Leave at once: the container goes away, and the switches' watchdog threads would hold it open.
+            os._exit(0 if passed else 1)
+        CLI(net)
+        return 0
+    finally:
+        net.stop()
 
 
 if __name__ == "__main__":
     setLogLevel("info")
-    run()
+    sys.exit(run())
